@@ -1,0 +1,16 @@
+# Normalisation des fins de ligne pour les fichiers texte
+* text=auto
+
+# Le script PowerShell doit conserver ses octets exacts (BOM UTF-8 + CRLF)
+*.ps1 -text
+*.reg -text
+
+# Documentation et configuration
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.editorconfig text eol=lf
+LICENSE text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf

@@ -1,0 +1,88 @@
+name: Signaler un bug
+description: Signaler un comportement inattendu ou une erreur du script.
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Merci de prendre le temps de décrire précisément le problème.
+        **Ne publiez pas de données personnelles, de clés de licence ou de secrets** dans ce ticket.
+        Pour une faille de sécurité, consultez `SECURITY.md` et n'ouvrez pas d'issue publique.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description du problème
+      description: Que s'est-il passé, et qu'attendiez-vous ?
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Étapes pour reproduire
+      placeholder: |
+        1. Ouvrir une console PowerShell 5.1 élevée
+        2. Exécuter ...
+        3. Observer ...
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Édition et version de Windows
+      description: Résultat de `winver` (édition, build, UBR).
+      placeholder: "Windows 11 Enterprise 24H2, build 26100.xxxx"
+    validations:
+      required: true
+
+  - type: input
+    id: powershell
+    attributes:
+      label: Version de PowerShell
+      description: Résultat de `$PSVersionTable.PSVersion`.
+      placeholder: "5.1.26100.x"
+    validations:
+      required: true
+
+  - type: textarea
+    id: commande
+    attributes:
+      label: Commande exécutée
+      description: Indiquez toutes les options utilisées.
+      render: powershell
+      placeholder: "powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\Invoke-EnterpriseLTSCDebloat.ps1 -DryRun"
+    validations:
+      required: true
+
+  - type: textarea
+    id: journal
+    attributes:
+      label: Extrait du journal ou de la sortie
+      description: Copiez les lignes utiles du journal `C:\ProgramData\EnterpriseLTSC-Debloat\Logs\debloat-*.log`, sans informations sensibles.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: contexte
+    attributes:
+      label: Contexte supplémentaire
+      description: Politique de groupe, Intune, antivirus tiers, machine virtuelle, etc.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: verification
+    attributes:
+      label: Vérifications
+      options:
+        - label: J'ai testé avec la dernière version du script.
+          required: true
+        - label: J'ai relu le README et le dossier `docs/`.
+          required: true
+        - label: J'ai vérifié que mon message ne contient aucune donnée sensible.
+          required: true

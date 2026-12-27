@@ -1,0 +1,28 @@
+# Journaux et sauvegardes locales
+*.log
+Logs/
+Backup/
+EnterpriseLTSC-Debloat-Backup/
+
+# Sorties de tests locaux
+test-results/
+*.tmp
+*.temp
+
+# IDE et éditeurs
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+
+# Système d'exploitation
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Secrets et certificats
+*.pem
+*.key
+*.pfx
+secrets/

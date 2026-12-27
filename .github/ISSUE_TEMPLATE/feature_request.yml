@@ -1,0 +1,54 @@
+name: Proposer une amélioration
+description: Suggérer une nouvelle option, un réglage LTSC ou une amélioration.
+title: "[Idée] "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Merci de décrire le besoin et le comportement attendu. Les propositions doivent respecter les règles de `CONTRIBUTING.md` (PowerShell 5.1, pas de désactivation des composants de sécurité, pas de retrait d'Edge/WebView2/runtimes protégés).
+
+  - type: textarea
+    id: besoin
+    attributes:
+      label: Besoin ou problème à résoudre
+      description: Quel cas d'usage ou quelle limitation motive cette proposition ?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposition
+    attributes:
+      label: Proposition
+      description: Décrivez le comportement souhaité, les options éventuelles et les valeurs de registre ou cmdlets envisagées.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives envisagées
+    validations:
+      required: false
+
+  - type: input
+    id: source
+    attributes:
+      label: Source ou documentation
+      description: Lien vers la documentation Microsoft, un ADMX/CSP ou une source technique vérifiable.
+      placeholder: "https://learn.microsoft.com/..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: verification
+    attributes:
+      label: Vérifications
+      options:
+        - label: La proposition ne désactive pas Defender, Windows Update, le pare-feu, BITS, WpnService, Edge Update, l'imprimante ou SysMain.
+          required: true
+        - label: La proposition ne retire ni Edge, ni WebView2, ni les runtimes protégés.
+          required: true
+        - label: J'ai recherché une proposition similaire dans les issues existantes.
+          required: true

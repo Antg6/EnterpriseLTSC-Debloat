@@ -1,0 +1,53 @@
+name: Validation PowerShell
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validation:
+    name: Syntaxe, encodage et aide
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Vérifier la syntaxe, le BOM et l'aide
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scriptPath = Join-Path $env:GITHUB_WORKSPACE 'Invoke-EnterpriseLTSCDebloat.ps1'
+          if (-not (Test-Path -LiteralPath $scriptPath)) {
+            throw "Script introuvable : $scriptPath"
+          }
+
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object {
+              Write-Host "ERREUR ligne $($_.Extent.StartLineNumber), colonne $($_.Extent.StartColumnNumber) : $($_.Message)"
+            }
+            throw "$($errors.Count) erreur(s) de syntaxe PowerShell."
+          }
+
+          $bytes = [System.IO.File]::ReadAllBytes($scriptPath)
+          if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+            throw "Le script doit être encodé en UTF-8 avec BOM."
+          }
+
+          $help = Get-Help $scriptPath -ErrorAction Stop
+          if ([string]::IsNullOrWhiteSpace($help.Synopsis)) {
+            throw "Aide intégrée introuvable."
+          }
+
+          Write-Host "Syntaxe PowerShell valide : $($tokens.Count) jetons analysés."
+          Write-Host "Encodage UTF-8 avec BOM confirmé."
+          Write-Host "Aide reconnue : $($help.Synopsis)"
