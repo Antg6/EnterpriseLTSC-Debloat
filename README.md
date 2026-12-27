@@ -25,12 +25,14 @@ Script PowerShell autonome pour **Windows 11 Enterprise, Enterprise LTSC, IoT En
 ## Points clés
 
 - **Applications :** retire les paquets installés et provisionnés des applications grand public, jeux/Xbox, communication, Office Hub, Copilot/IA, Widgets, DevHome, Feedback Hub, etc.
-- **Registre :** applique des stratégies de type LTSC pour la télémétrie, les publicités et suggestions, Copilot/Recall/Click to Do, la recherche web, la localisation, les widgets, Game DVR, Delivery Optimization sans partage pair-à-pair, WPBT, Edge et l'Explorateur.
+- **Registre :** applique des stratégies de type LTSC pour la télémétrie (dont le téléchargement OneSettings), les publicités et suggestions, Copilot/Recall/Click to Do, la recherche web/Cortana, la localisation, les widgets, Game DVR, Delivery Optimization sans partage pair-à-pair, WPBT, Edge et l'Explorateur.
 - **Profil par défaut :** les réglages utilisateur sont appliqués au compte courant **et** au profil `C:\Users\Default`.
-- **Services et tâches :** désactive de façon ciblée les services et tâches de télémétrie, de feedback et de cartes.
+- **Services et tâches :** désactive de façon ciblée les services et tâches de télémétrie, de feedback et de cartes (28 tâches planifiées, dont `Device Information` et `Flighting`).
 - **OneDrive :** désinstalle OneDrive, nettoie ses tâches planifiées et bloque la synchronisation, **sans supprimer les fichiers personnels**.
 - **Sécurité :** ne désactive ni Defender, ni Windows Update, ni le pare-feu, ni BITS, ni WpnService, ni Edge Update, et ne retire pas Edge, WebView2 ou les runtimes Appx.
-- **Sauvegardes :** point de restauration système (si possible), export du registre avant modification, copie du profil par défaut, journalisation et résumé final.
+- **Garde-fous :** des invariants de sécurité vérifient le plan complet avant toute action (même en `-DryRun`) et interrompent le script si une cible protégée est détectée ; chaque fonction d'exécution applique aussi ses propres protections.
+- **Sauvegardes :** point de restauration système (si possible), export du registre avant modification, copie du profil par défaut, journalisation détaillée du plan et résumé final.
+- **Tests :** harnais autonome `tests/Test-DebloatScript.ps1` (41 tests, dont 9 scénarios `-DryRun` en processus enfant) et analyse PSScriptAnalyzer sans avertissement.
 
 ## Prérequis
 
@@ -72,9 +74,9 @@ Après l'exécution, **déconnectez-vous et reconnectez-vous**, ou redémarrez, 
 | `-DryRun` | Affiche le plan complet sans modifier le système. |
 | `-KeepStore` | Conserve le Microsoft Store et `StorePurchaseApp`. |
 | `-KeepOneDrive` | Conserve OneDrive et n'applique pas les stratégies de blocage. |
-| `-KeepApps 'A,B'` | Noms de paquets ou motifs (`*`) à ne jamais retirer. |
+| `-KeepApps 'A,B'` | Noms de paquets ou motifs (`*`) à ne jamais retirer ; un motif couvrant `Microsoft.WindowsStore` conserve aussi `StorePurchaseApp`. |
 | `-RemoveEssentials` | Retire aussi les accessoires conservés par défaut. |
-| `-PerformanceVisuals` | Désactive transparence, animations et délai des menus. |
+| `-PerformanceVisuals` | Désactive transparence, animations, délai des menus et préchargement de l'Explorateur. |
 | `-SkipRestorePoint` | N'essaie pas de créer un point de restauration. |
 | `-Force` | Supprime la question de confirmation. |
 
@@ -101,7 +103,7 @@ Documentation détaillée : [docs/OPTIONS.md](docs/OPTIONS.md).
 - **Sécurité et maintenance :** Defender, Windows Update, pare-feu Windows, BITS, WpnService (notifications Push), Edge Update, SysMain, imprimante.
 - **Navigateur :** Microsoft Edge et WebView2.
 - **Accessoires Windows :** Terminal, Bloc-notes, Paint, Photos, Capture d'écran, Calculatrice, Horloge, Appareil photo, Enregistreur vocal, Lecteur multimédia — sauf avec `-RemoveEssentials`.
-- **Runtimes Appx :** `Microsoft.UI.Xaml*`, `Microsoft.VCLibs*`, `Microsoft.WindowsAppRuntime*`, `Microsoft.WindowsAppRuntime.CBS*`. Ils sont protégés dans le code et ne peuvent pas être ciblés par les listes de suppression.
+- **Runtimes Appx :** `Microsoft.UI.Xaml*`, `Microsoft.VCLibs*`, `Microsoft.WindowsAppRuntime*`, `Microsoft.WindowsAppRuntime.CBS*`, `Microsoft.NET.Native.*`. Ils sont protégés dans le code et ne peuvent pas être ciblés par les listes de suppression.
 - **Applications tierces :** toute application absente de la liste de débloatage n'est pas touchée.
 - **Fichiers personnels :** aucun fichier utilisateur n'est supprimé, y compris dans le dossier OneDrive.
 
@@ -122,12 +124,14 @@ Procédure détaillée : [docs/RESTAURATION.md](docs/RESTAURATION.md).
 EnterpriseLTSC-Debloat/
 ├─ .github/
 │  ├─ ISSUE_TEMPLATE/         # Modèles de ticket GitHub
-│  ├─ workflows/validation.yml # Intégration continue (syntaxe + aide)
+│  ├─ workflows/validation.yml # Intégration continue (PSScriptAnalyzer + tests + DryRun)
 │  └─ pull_request_template.md
 ├─ docs/
 │  ├─ FONCTIONNEMENT.md       # Détail des actions du script
 │  ├─ OPTIONS.md              # Options et exemples
 │  └─ RESTAURATION.md         # Retour arrière
+├─ tests/
+│  └─ Test-DebloatScript.ps1  # Harnais de tests autonome (PowerShell 5.1)
 ├─ .editorconfig
 ├─ .gitattributes
 ├─ .gitignore
@@ -135,25 +139,30 @@ EnterpriseLTSC-Debloat/
 ├─ CONTRIBUTING.md
 ├─ Invoke-EnterpriseLTSCDebloat.ps1
 ├─ LICENSE
+├─ PSScriptAnalyzerSettings.psd1
 ├─ README.md
 └─ SECURITY.md
 ```
 
 ## Validation
 
-La validation peut être refaite localement :
+La validation peut être refaite localement avec Windows PowerShell 5.1 :
 
 ```powershell
-$tokens = $null; $errors = $null
-[System.Management.Automation.Language.Parser]::ParseFile(
-    (Resolve-Path '.\Invoke-EnterpriseLTSCDebloat.ps1'), [ref]$tokens, [ref]$errors
-) | Out-Null
-"Erreurs de syntaxe : $($errors.Count)"
+# 1. Tests automatisés (structure, BOM, aide, garde dot-source, invariants, plan, DryRun)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-DebloatScript.ps1
 
+# 2. Simulation directe sur la machine cible
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Invoke-EnterpriseLTSCDebloat.ps1 -DryRun
+
+# 3. Analyse statique (optionnel : nécessite le module PSScriptAnalyzer)
+Invoke-ScriptAnalyzer -Path .\Invoke-EnterpriseLTSCDebloat.ps1 -Settings .\PSScriptAnalyzerSettings.psd1
+Invoke-ScriptAnalyzer -Path .\tests\Test-DebloatScript.ps1 -Settings .\PSScriptAnalyzerSettings.psd1
 ```
 
-Le workflow GitHub Actions `.github/workflows/validation.yml` vérifie automatiquement la syntaxe PowerShell, l'encodage UTF-8 avec BOM et la présence de l'aide intégrée à chaque `push` et `pull request`.
+Le harnais de tests simule Windows 11 Enterprise dans un processus enfant pour exécuter les scénarios `-DryRun` (`défaut`, `-KeepStore`, `-KeepApps`, `-RemoveEssentials`, `-PerformanceVisuals`, `-KeepOneDrive`, combinaisons) sans modifier le système. Il vérifie également que le plan par défaut contient 177 opérations de registre sur 69 clés (dont 9 services), 61 applications ciblées et 28 tâches planifiées, et qu'aucun composant protégé n'est ciblé.
+
+Le workflow GitHub Actions `.github/workflows/validation.yml` exécute automatiquement PSScriptAnalyzer, les tests automatisés et les scénarios `-DryRun` à chaque `push` et `pull request`.
 
 ## Limites et avertissements
 

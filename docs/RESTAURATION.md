@@ -14,7 +14,7 @@
 | `*.reg` | Export des clés de registre **avant** modification |
 | `manifest.txt` | Correspondance entre chaque fichier `.reg` et la clé exportée |
 | `cles-creees.txt` | Clés qui n'existaient pas avant l'exécution (non exportables) |
-| `taches-desactivees.txt` | Tâches planifiées désactivées et commandes pour les réactiver |
+| `taches-desactivees.txt` | Tâches planifiées désactivées lors de cette exécution et commandes pour les réactiver |
 | `NTUSER.DAT.default.bak` | Copie du profil utilisateur par défaut avant modification |
 | `LISEZ-MOI.txt` | Rappel de la procédure de restauration |
 

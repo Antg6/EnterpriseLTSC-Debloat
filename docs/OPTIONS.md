@@ -29,19 +29,20 @@ Affiche le plan sans effectuer aucune modification :
 - applications ciblées et applications présentes dans l'inventaire accessible ;
 - nombre d'opérations de registre et de clés concernées ;
 - services et tâches planifiées qui seraient modifiés ;
-- action prévue pour OneDrive.
+- action prévue pour OneDrive ;
+- résultat du contrôle des invariants de sécurité (aucun composant protégé ciblé).
 
-Sans élévation, l'inventaire est limité au compte courant et les paquets provisionnés ne sont pas visibles. Pour un inventaire complet, lancez `-DryRun` dans une console élevée.
+À titre indicatif, sur une machine où les 9 services ciblés sont présents, le plan par défaut comporte 61 applications ciblées, 177 opérations de registre sur 69 clés et 28 tâches planifiées. Sans élévation, l'inventaire est limité au compte courant et les paquets provisionnés ne sont pas visibles. Pour un inventaire complet, lancez `-DryRun` dans une console élevée.
 
 ### `-KeepStore`
 
-Conserve `Microsoft.WindowsStore` et `Microsoft.StorePurchaseApp`.
+Conserve `Microsoft.WindowsStore` et `Microsoft.StorePurchaseApp` (59 applications ciblées au lieu de 61). Les valeurs `NoUseStoreOpenWith` (HKLM et HKCU) sont retirées du plan de registre, qui passe de 177 à 175 opérations.
 
 Sans cette option, le Microsoft Store est retiré (comportement par défaut, proche d'IoT Enterprise LTSC). Pour le réinstaller plus tard : `wsreset -i`.
 
 ### `-KeepOneDrive`
 
-Conserve OneDrive : ni désinstallation, ni suppression des tâches planifiées, ni stratégies de blocage de synchronisation.
+Conserve OneDrive : ni désinstallation, ni suppression des tâches planifiées, ni stratégies de blocage de synchronisation (5 opérations de registre et 3 clés en moins : plan à 172 opérations sur 66 clés).
 
 Sans cette option, OneDrive est désinstallé mais **les fichiers personnels ne sont pas supprimés**.
 
@@ -60,9 +61,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Invoke-EnterpriseLTSCD
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Invoke-EnterpriseLTSCDebloat.ps1 -KeepApps 'Microsoft.Xbox*'
 ```
 
-Si `Microsoft.WindowsStore` correspond à un motif de `-KeepApps`, le Store et `StorePurchaseApp` sont conservés, comme avec `-KeepStore`.
+Si `Microsoft.WindowsStore` correspond à un motif de `-KeepApps`, le Store et `StorePurchaseApp` sont conservés, comme avec `-KeepStore` (y compris si le motif cible aussi `StorePurchaseApp` seul).
 
-Les runtimes protégés (`Microsoft.UI.Xaml*`, `Microsoft.VCLibs*`, `Microsoft.WindowsAppRuntime*`, `Microsoft.WindowsAppRuntime.CBS*`) ne peuvent pas être retirés, quelle que soit la combinaison d'options.
+Les applications protégées (runtimes `Microsoft.UI.Xaml*`, `Microsoft.VCLibs*`, `Microsoft.WindowsAppRuntime*`, `Microsoft.WindowsAppRuntime.CBS*`, `Microsoft.NET.Native.*`, Edge, WebView2, shell, `Microsoft.DesktopAppInstaller*`) ne peuvent pas être retirées, quelle que soit la combinaison d'options.
 
 ### `-RemoveEssentials`
 
@@ -87,11 +88,12 @@ Applique des réglages visuels plus sobres, au compte courant et au profil par d
 
 - transparence désactivée ;
 - animations de la barre des tâches désactivées ;
+- préchargement de l'Explorateur désactivé (`ShouldPrelaunchFileExplorer = 0`, appliqué uniquement avec cette option) ;
 - `VisualFXSetting = 2` (« Ajuster afin d'obtenir les meilleures performances ») ;
 - délai des menus à `0` ;
 - animation de réduction/agrandissement des fenêtres désactivée (`MinAnimate = 0`).
 
-Ce n'est pas le réglage LTSC par défaut : l'option est destinée aux utilisateurs qui privilégient la performance.
+Soit 6 opérations de registre et 4 clés supplémentaires (plan à 183 opérations sur 73 clés). Ce n'est pas le réglage LTSC par défaut : l'option est destinée aux utilisateurs qui privilégient la performance.
 
 ### `-SkipRestorePoint`
 
@@ -128,6 +130,12 @@ powershell.exe -NoProfile -Command "Get-Help '.\Invoke-EnterpriseLTSCDebloat.ps1
 | Code | Signification |
 |---|---|
 | `0` | Exécution terminée, simulation terminée ou opération annulée par l'utilisateur |
-| `1` | Édition ou build non pris en charge, droits insuffisants, PowerShell 7 / 32 bits, erreur bloquante ou erreur inattendue |
+| `1` | Édition ou build non pris en charge, droits insuffisants, PowerShell 7 / 32 bits, invariant de sécurité violé, erreur bloquante ou erreur inattendue |
 
 Les échecs d'opérations individuelles (une application, une clé de registre, un service, une tâche) sont journalisés et n'interrompent pas le script ; ils apparaissent dans le résumé final.
+
+## Invariants de sécurité
+
+Avant toute action (y compris en `-DryRun`), le plan complet est contrôlé par `Assert-SafetyInvariant` : applications protégées, services protégés ou type de démarrage hors `3`/`4`, clés ou valeurs de registre interdites (Defender, pare-feu, Windows Update, BITS, clés `Services` des services protégés) et tâches planifiées de mise à jour/maintenance/sécurité. En cas de violation, le script affiche le détail et s'arrête avec le code `1` sans rien modifier.
+
+Chaque fonction d'exécution applique en outre ses propres protections : une entrée protégée est ignorée avec un avertissement, sans interrompre le reste du script. Voir [FONCTIONNEMENT.md](FONCTIONNEMENT.md#garde-fous-et-invariants-de-sécurité).

@@ -22,6 +22,11 @@
       - ne modifie pas le plan d'alimentation ;
       - ne supprime aucun fichier personnel (dossier OneDrive inclus).
 
+    Garde-fous : avant toute modification, une fonction d'invariants de sécurité vérifie le plan
+    (applications, services, registre, tâches) et interrompt le script si une opération vise un
+    composant protégé (Defender, Windows Update, pare-feu, BITS, WpnService, Edge Update, SysMain,
+    imprimante, runtimes Appx, Edge/WebView2, tâches de maintenance).
+
 .PARAMETER DryRun
     Simule tout : affiche le plan sans modifier le système. Fonctionne sans élévation (inventaire partiel).
 
@@ -60,6 +65,7 @@
     .\Invoke-EnterpriseLTSCDebloat.ps1 -KeepStore -KeepOneDrive -Force
 
 .NOTES
+    Version : 1.1.0
     Cible : Windows 11 Enterprise / Enterprise LTSC / IoT Enterprise LTSC / Education (build 22000+).
     Exécuter depuis votre propre compte, dans une console Windows PowerShell 5.1 64 bits élevée
     (powershell.exe, et non PowerShell 7 / pwsh).
@@ -80,10 +86,15 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+$script:ScriptVersion = '1.1.0'
 $script:LogPath = $null
 $script:BackupDir = $null
 $script:WarningCount = 0
 $script:ErrorCount = 0
+$script:IsAdmin = $false
+$script:KeepPatterns = @()
+$script:TargetApps = @()
+$script:KeepStoreEffective = $false
 $script:DefaultHiveKey = '_EnterpriseDebloatDefault'
 $script:DefaultHiveMounted = $false
 $script:RegOps = New-Object 'System.Collections.Generic.List[object]'
@@ -113,7 +124,12 @@ function Write-Log {
     if ($Level -eq 'ERROR') { $script:ErrorCount++ }
 
     if ($script:LogPath) {
-        try { Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue } catch { }
+        try {
+            Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 -ErrorAction Stop
+        }
+        catch {
+            Write-Verbose "Impossible d'écrire dans le journal : $($_.Exception.Message)"
+        }
     }
 }
 
@@ -122,8 +138,11 @@ function Write-Detail {
     if ($script:LogPath) {
         try {
             $line = '[{0}] [DETAIL] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message
-            Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
-        } catch { }
+            Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 -ErrorAction Stop
+        }
+        catch {
+            Write-Verbose "Impossible d'écrire le détail dans le journal : $($_.Exception.Message)"
+        }
     }
     Write-Verbose $Message
 }
@@ -218,13 +237,197 @@ $script:StoreApps = @(
     'Microsoft.StorePurchaseApp'
 )
 
-# Frameworks et runtimes Appx à ne jamais retirer, même si -RemoveEssentials est utilisé.
+# Frameworks, runtimes, shell et composants système à ne jamais retirer, même avec -RemoveEssentials.
 $script:ProtectedAppPatterns = @(
+    # Frameworks et runtimes Appx
     'Microsoft.UI.Xaml*',
     'Microsoft.VCLibs*',
     'Microsoft.WindowsAppRuntime*',
-    'Microsoft.WindowsAppRuntime.CBS*'
+    'Microsoft.WindowsAppRuntime.CBS*',
+    'Microsoft.NET.Native.*',
+    # Navigateur et composants Web
+    'Microsoft.MicrosoftEdge*',
+    'Microsoft.Win32WebViewHost*',
+    # Shell, session et expérience de connexion
+    'Microsoft.Windows.ShellExperienceHost*',
+    'Microsoft.Windows.StartMenuExperienceHost*',
+    'Microsoft.Windows.Search*',
+    'Microsoft.Windows.CloudExperienceHost*',
+    'MicrosoftWindows.Client.CBS*',
+    'MicrosoftWindows.Client.Core*',
+    'MicrosoftWindows.Client.FileExp*',
+    'Microsoft.AAD.BrokerPlugin*',
+    'Microsoft.AccountsControl*',
+    'Microsoft.LockApp*',
+    'Microsoft.Windows.SecureAssessmentBrowser*',
+    # Gestionnaire de paquets (winget)
+    'Microsoft.DesktopAppInstaller*'
 )
+
+# Services de sécurité et de maintenance : aucune opération de service ni de registre sur leurs clés.
+$script:ProtectedServices = @(
+    'WinDefend', 'WdNisSvc', 'Sense', 'SecurityHealthService', 'wscsvc', 'webthreatdefsvc', 'webthreatdefusersvc',
+    'SgrmAgent', 'SgrmBroker',                                             # System Guard
+    'mpssvc', 'MpsSvc', 'SharedAccess',                                    # Pare-feu (mpssvc ; MpsSvc = alias historique)
+    'wuauserv', 'UsoSvc', 'WaaSMedicSvc', 'DoSvc', 'CryptSvc', 'TrustedInstaller', # Windows Update et dépendances
+    'BITS', 'WpnService', 'WpnUserService*', 'edgeupdate', 'edgeupdatem',  # Transfert, notifications Push, Edge Update
+    'SysMain', 'Spooler',                                                  # Préchargement mémoire et impression
+    'EventLog', 'RpcSs', 'DcomLaunch', 'Power', 'PlugPlay', 'BrokerInfrastructure', 'Schedule', 'gpsvc'
+)
+
+# Clés de registre interdites (motifs avec jokers, préfixés par la ruche).
+$script:ProtectedRegistryPathPatterns = @(
+    'HKLM\SOFTWARE\Policies\Microsoft\Windows Defender*',
+    'HKLM\SOFTWARE\Microsoft\Windows Defender*',
+    'HKLM\SOFTWARE\Policies\Microsoft\WindowsFirewall*',
+    'HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy*',
+    'HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate*',
+    'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate*',
+    'HKLM\SOFTWARE\Microsoft\WindowsUpdate\Auto Update*',
+    'HKLM\SOFTWARE\Policies\Microsoft\Windows\BITS*'
+)
+
+# Noms de valeurs interdits où qu'ils soient (garde-fou contre une régression future).
+$script:ForbiddenRegistryValueNames = @(
+    'DisableAntiSpyware', 'DisableAntiVirus', 'DisableRealtimeMonitoring', 'DisableBehaviorMonitoring',
+    'DisableIOAVProtection', 'DisableScriptScanning', 'DisableArchiveScanning', 'DisableIntrusionPreventionSystem',
+    'DisableBlockAtFirstSeen', 'DisableSecurityHealthService', 'DisableFirewall', 'EnableFirewall',
+    'NoAutoUpdate', 'DoNotConnectToWindowsUpdateInternetLocations', 'DisableWindowsUpdateAccess',
+    'RemoveWindowsUpdateAccess', 'SetDisableUXWUAccess'
+)
+
+# Tâches planifiées interdites (mises à jour, maintenance, sécurité, sauvegarde système).
+$script:ProtectedTaskPathPatterns = @(
+    '\Microsoft\Windows\UpdateOrchestrator\*',
+    '\Microsoft\Windows\WindowsUpdate\*',
+    '\Microsoft\Windows\WaaSMedic\*',
+    '\Microsoft\Windows\Maintenance\*',
+    '\Microsoft\Windows\Registry\*',
+    '\Microsoft\Windows\Defrag\*',
+    '\Microsoft\Windows\BitLocker\*',
+    '\Microsoft\Windows\SystemRestore\*',
+    '\Microsoft\Windows\Windows Defender\*'
+)
+
+# ============================================================================
+#  Invariants de sécurité
+# ============================================================================
+function Test-IsProtectedApp {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    foreach ($pattern in $script:ProtectedAppPatterns) {
+        if ($Name -like $pattern) { return $true }
+    }
+    return $false
+}
+
+function Test-IsProtectedService {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    foreach ($pattern in $script:ProtectedServices) {
+        if ($Name -like $pattern) { return $true }
+    }
+    return $false
+}
+
+function Test-IsForbiddenRegistryOperation {
+    param(
+        [Parameter(Mandatory = $true)][string]$Hive,
+        [Parameter(Mandatory = $true)][string]$Path,
+        [AllowEmptyString()][string]$Name = ''
+    )
+
+    $fullPath = '{0}\{1}' -f $Hive, $Path
+    foreach ($pattern in $script:ProtectedRegistryPathPatterns) {
+        if ($fullPath -like $pattern) { return $true }
+    }
+
+    if ($Hive -ieq 'HKLM' -and $Path -match '^SYSTEM\\CurrentControlSet\\Services\\([^\\]+)(\\|$)') {
+        if (Test-IsProtectedService -Name $Matches[1]) { return $true }
+    }
+
+    foreach ($forbidden in $script:ForbiddenRegistryValueNames) {
+        if ($Name -ieq $forbidden) { return $true }
+    }
+    return $false
+}
+
+function Test-IsProtectedTask {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    $fullName = "$Path$Name"
+    foreach ($pattern in $script:ProtectedTaskPathPatterns) {
+        if ($fullName -like $pattern) { return $true }
+    }
+    return $false
+}
+
+function Get-SafetyInvariantViolation {
+    param(
+        [string[]]$TargetApps = @(),
+        [object[]]$Services = @(),
+        [object[]]$RegistryOps = @(),
+        [object[]]$Tasks = @()
+    )
+
+    $violations = New-Object 'System.Collections.Generic.List[string]'
+
+    foreach ($app in @($TargetApps)) {
+        if ([string]::IsNullOrWhiteSpace([string]$app)) {
+            $violations.Add('Application ciblée vide ou nulle.')
+            continue
+        }
+        if (Test-IsProtectedApp -Name ([string]$app)) {
+            $violations.Add("Application protégée ciblée : $app")
+        }
+    }
+
+    foreach ($svc in @($Services)) {
+        if ($null -eq $svc) { continue }
+        $name = [string]$svc.Name
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            $violations.Add('Service ciblé sans nom.')
+            continue
+        }
+        if (Test-IsProtectedService -Name $name) {
+            $violations.Add("Service protégé ciblé : $name")
+        }
+        $start = [int]$svc.Start
+        if ($start -ne 3 -and $start -ne 4) {
+            $violations.Add("Service ${name} : type de démarrage non autorisé ($start) ; seuls 3 (manuel) et 4 (désactivé) sont permis.")
+        }
+    }
+
+    foreach ($op in @($RegistryOps)) {
+        if ($null -eq $op) { continue }
+        if (Test-IsForbiddenRegistryOperation -Hive ([string]$op.Hive) -Path ([string]$op.Path) -Name ([string]$op.Name)) {
+            $violations.Add("Opération registre interdite : $($op.Hive)\$($op.Path) :: $($op.Name)")
+        }
+    }
+
+    foreach ($task in @($Tasks)) {
+        if ($null -eq $task) { continue }
+        if (Test-IsProtectedTask -Path ([string]$task.Path) -Name ([string]$task.Name)) {
+            $violations.Add("Tâche planifiée protégée ciblée : $($task.Path)$($task.Name)")
+        }
+    }
+
+    return @($violations)
+}
+
+function Assert-SafetyInvariant {
+    param(
+        [string[]]$TargetApps = @(),
+        [object[]]$Services = @(),
+        [object[]]$RegistryOps = @(),
+        [object[]]$Tasks = @()
+    )
+
+    $violations = @(Get-SafetyInvariantViolation -TargetApps $TargetApps -Services $Services -RegistryOps $RegistryOps -Tasks $Tasks)
+    if ($violations.Count -gt 0) {
+        throw ("Invariants de sécurité violés :`n  - " + ($violations -join "`n  - "))
+    }
+}
 
 # ============================================================================
 #  Construction des opérations registre
@@ -234,7 +437,7 @@ function Add-RegValue {
         [Parameter(Mandatory = $true)][ValidateSet('HKLM', 'HKCU', 'HKCR')][string]$Hive,
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$Name,
-        [Parameter(Mandatory = $true)]$Value
+        [Parameter(Mandatory = $true)][AllowEmptyString()]$Value
     )
 
     if ($Value -is [string]) {
@@ -259,7 +462,7 @@ function Add-RegValue {
     })
 }
 
-function Remove-RegValueOp {
+function Add-RegValueDeletion {
     param(
         [Parameter(Mandatory = $true)][ValidateSet('HKLM', 'HKCU', 'HKCR')][string]$Hive,
         [Parameter(Mandatory = $true)][string]$Path,
@@ -276,7 +479,7 @@ function Remove-RegValueOp {
     })
 }
 
-function Add-MultiRegValues {
+function Add-RegValueSet {
     param(
         [Parameter(Mandatory = $true)][ValidateSet('HKLM', 'HKCU', 'HKCR')][string]$Hive,
         [Parameter(Mandatory = $true)][string]$Path,
@@ -288,56 +491,63 @@ function Add-MultiRegValues {
     }
 }
 
-function Build-RegistryPlan {
+function Initialize-RegistryPlan {
+    param(
+        [switch]$KeepOneDrive,
+        [switch]$PerformanceVisuals,
+        [switch]$KeepStore
+    )
+
+    $script:RegOps.Clear()
+
     # ------------------------------------------------------------------
     #  Télémétrie, confidentialité, contenu grand public, IA (HKLM)
     # ------------------------------------------------------------------
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Values @{
         'AllowTelemetry'                 = 0
         'AllowDeviceNameInTelemetry'     = 0
         'LimitDiagnosticLogCollection'   = 1
         'LimitDumpCollection'            = 1
         'DoNotShowFeedbackNotifications' = 1
+        'DisableOneSettingsDownloads'    = 1
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection' -Values @{
         'AllowTelemetry' = 0
     }
 
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\AppCompat' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\AppCompat' -Values @{
         'AITEnable'       = 0
         'DisableInventory' = 1
         'DisableUAR'      = 1
     }
 
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting' -Values @{
         'Disabled' = 1
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Microsoft\Windows\Windows Error Reporting' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Microsoft\Windows\Windows Error Reporting' -Values @{
         'Disabled' = 1
     }
 
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\SQMClient\Windows' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\SQMClient\Windows' -Values @{
         'CEIPEnable' = 0
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Microsoft\SQMClient\Windows' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Microsoft\SQMClient\Windows' -Values @{
         'CEIPEnable' = 0
     }
 
-    # Cloud Content : supprime les suggestions, publicités, applis poussées, Spotlight, etc.
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\CloudContent' -Values @{
+    # Cloud Content (portée machine) : suggestions, publicités, applis poussées, Copilot, Get Started.
+    # Les stratégies CloudContent de portée utilisateur sont appliquées plus bas, sous HKCU.
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\CloudContent' -Values @{
         'DisableWindowsConsumerFeatures'              = 1
         'DisableConsumerAccountStateContent'          = 1
         'DisableCloudOptimizedContent'                = 1
         'DisableSoftLanding'                          = 1
-        'DisableWindowsSpotlightFeatures'             = 1
-        'DisableThirdPartySuggestions'                = 1
-        'DisableTailoredExperiencesWithDiagnosticData' = 1
         'DisableCopilotPinScreen'                     = 1
         'DisableGetStarted'                           = 1
     }
 
     # Recall / Click to Do / Copilot
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\WindowsAI' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\WindowsAI' -Values @{
         'DisableAIDataAnalysis'  = 1
         'AllowRecallEnablement'  = 0
         'AllowRecallExport'      = 0
@@ -345,24 +555,28 @@ function Build-RegistryPlan {
         'DisableClickToDo'       = 1
         'DisableSettingsAgent'   = 1
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' -Values @{
         'TurnOffWindowsCopilot' = 1
     }
+    # Masque l'entrée "Ask Copilot" du menu contextuel (GUID du gestionnaire de shell Copilot).
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked' -Values @{
+        '{CB3B0003-8088-4EDE-8769-8B354AB2FF8C}' = ''
+    }
     # Runtime Copilot : clé utilisateur (et non une stratégie HKLM)
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\WindowsCopilot' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\WindowsCopilot' -Values @{
         'AllowCopilotRuntime' = 0
     }
 
     # Identifiant publicitaire, historique d'activité, recherche, localisation
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo' -Values @{
         'DisabledByGroupPolicy' = 1
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\System' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\System' -Values @{
         'EnableActivityFeed'    = 0
         'PublishUserActivities' = 0
         'UploadUserActivities'  = 0
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\Windows Search' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\Windows Search' -Values @{
         'AllowCortana'                               = 0
         'CortanaConsent'                             = 0
         'DisableWebSearch'                           = 1
@@ -372,43 +586,43 @@ function Build-RegistryPlan {
         'AllowSearchToUseLocation'                   = 0
         'EnableDynamicContentInWSB'                  = 0
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors' -Values @{
         'DisableLocation'         = 1
         'DisableLocationScripting' = 1
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\FindMyDevice' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\FindMyDevice' -Values @{
         'AllowFindMyDevice' = 0
     }
 
     # Widgets, Game DVR, Delivery Optimization sans partage pair-à-pair
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Dsh' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Dsh' -Values @{
         'AllowNewsAndInterests' = 0
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\GameDVR' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\GameDVR' -Values @{
         'AllowGameDVR' = 0
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' -Values @{
         'DODownloadMode' = 0
     }
 
     # Métadonnées de périphériques et exécution WPBT (apps OEM injectées par le firmware)
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\Device Metadata' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\Device Metadata' -Values @{
         'PreventDeviceMetadataFromNetwork' = 1
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SYSTEM\CurrentControlSet\Control\Session Manager' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SYSTEM\CurrentControlSet\Control\Session Manager' -Values @{
         'DisableWpbtExecution' = 1
     }
 
     # Ne pas recevoir les mises à jour de fonctionnalités "au plus tôt"
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -Values @{
         'IsContinuousInnovationOptedIn' = 0
     }
 
     # IA dans les applis conservées (Bloc-notes, Paint)
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\WindowsNotepad' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\WindowsNotepad' -Values @{
         'DisableAIFeatures' = 1
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Paint' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Paint' -Values @{
         'DisableCocreator'          = 1
         'DisableGenerativeFill'     = 1
         'DisableImageCreator'       = 1
@@ -417,7 +631,7 @@ function Build-RegistryPlan {
     }
 
     # Microsoft Edge : publicités, suggestions, Copilot, démarrage en arrière-plan
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Edge' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Edge' -Values @{
         'NewTabPageContentEnabled'                  = 0
         'NewTabPageHideDefaultTopSites'             = 1
         'EdgeShoppingAssistantEnabled'              = 0
@@ -451,45 +665,61 @@ function Build-RegistryPlan {
     }
 
     # Explorateur / menu Démarrer / Paramètres
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' -Values @{
         'SettingsPageVisibility' = 'hide:home'
     }
-    Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\Explorer' -Values @{
+    Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\Explorer' -Values @{
         'HideRecommendedSection'         = 1
         'HideRecommendedPersonalizedSites' = 1
         'DisableGraphRecentItems'        = 1
     }
+    # Sans Microsoft Store, masque aussi "Rechercher des applications dans le Microsoft Store"
+    # du menu "Ouvrir avec" (la valeur est retirée du plan avec -KeepStore).
+    if (-not $KeepStore) {
+        Add-RegValue -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\Explorer' -Name 'NoUseStoreOpenWith' -Value 1
+    }
 
     # OneDrive : blocage par stratégie uniquement si on le retire
     if (-not $KeepOneDrive) {
-        Add-MultiRegValues -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\OneDrive' -Values @{
+        Add-RegValueSet -Hive HKLM -Path 'SOFTWARE\Policies\Microsoft\Windows\OneDrive' -Values @{
             'DisableFileSyncNGSC'                   = 1
             'DisableLibrariesDefaultSaveToOneDrive' = 1
         }
-        Remove-RegValueOp -Hive HKLM -Path 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name 'OneDriveSetup'
-        Remove-RegValueOp -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Run' -Name 'OneDrive'
-        Remove-RegValueOp -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Run' -Name 'OneDriveSetup'
+        Add-RegValueDeletion -Hive HKLM -Path 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name 'OneDriveSetup'
+        Add-RegValueDeletion -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Run' -Name 'OneDrive'
+        Add-RegValueDeletion -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Run' -Name 'OneDriveSetup'
     }
 
     # ------------------------------------------------------------------
     #  Réglages utilisateur (appliqués au compte courant + profil par défaut)
     # ------------------------------------------------------------------
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Policies\Microsoft\Windows\Explorer' -Values @{
-        'DisableSearchBoxSuggestions' = 1
-        'HideRecommendedSection'      = 1
+    Add-RegValueSet -Hive HKCU -Path 'Software\Policies\Microsoft\Windows\Explorer' -Values @{
+        'DisableSearchBoxSuggestions'      = 1
+        'HideRecommendedSection'           = 1
+        'HideRecommendedPersonalizedSites' = 1
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Policies\Microsoft\Windows\CloudContent' -Values @{
-        'DisableSpotlightCollectionOnDesktop' = 1
+    if (-not $KeepStore) {
+        Add-RegValue -Hive HKCU -Path 'Software\Policies\Microsoft\Windows\Explorer' -Name 'NoUseStoreOpenWith' -Value 1
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Policies\Microsoft\Windows\WindowsCopilot' -Values @{
+    # Stratégies CloudContent de portée utilisateur (Appliquées au compte courant et au profil par défaut).
+    Add-RegValueSet -Hive HKCU -Path 'Software\Policies\Microsoft\Windows\CloudContent' -Values @{
+        'DisableSpotlightCollectionOnDesktop'          = 1
+        'DisableWindowsSpotlightFeatures'              = 1
+        'DisableWindowsSpotlightOnSettings'            = 1
+        'DisableWindowsSpotlightOnActionCenter'        = 1
+        'DisableWindowsSpotlightWindowsWelcomeExperience' = 1
+        'DisableThirdPartySuggestions'                 = 1
+        'DisableTailoredExperiencesWithDiagnosticData' = 1
+    }
+    Add-RegValueSet -Hive HKCU -Path 'Software\Policies\Microsoft\Windows\WindowsCopilot' -Values @{
         'TurnOffWindowsCopilot' = 1
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Policies\Microsoft\Windows\WindowsAI' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Policies\Microsoft\Windows\WindowsAI' -Values @{
         'DisableAIDataAnalysis' = 1
         'DisableClickToDo'      = 1
     }
 
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -Values @{
         'ShowCopilotButton'            = 0
         'CopilotPWAPin'                = 0
         'TaskbarCompanion'             = 0
@@ -503,10 +733,9 @@ function Build-RegistryPlan {
         'ShowSyncProviderNotifications' = 0
         'HideFileExt'                  = 0
         'LaunchTo'                     = 1
-        'ShouldPrelaunchFileExplorer'  = 0
     }
 
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager' -Values @{
         'ContentDeliveryAllowed'           = 0
         'SubscribedContentEnabled'         = 0
         'OemPreInstalledAppsEnabled'       = 0
@@ -525,97 +754,102 @@ function Build-RegistryPlan {
         'SubscribedContent-353698Enabled'  = 0
     }
 
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\SystemSettings\AccountNotifications' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\SystemSettings\AccountNotifications' -Values @{
         'EnableAccountNotifications' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement' -Values @{
         'ScoobeSystemSettingEnabled' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.Suggested' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.Suggested' -Values @{
         'Enabled' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.BackupReminder' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.BackupReminder' -Values @{
         'Enabled' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Mobility' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Mobility' -Values @{
         'OptedIn' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\CDP' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\CDP' -Values @{
         'EnablePromotionalAppsForShare' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\SearchSettings' -Values @{
-        'IsStoreSuggestionsEnabled' = 0
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\SearchSettings' -Values @{
+        'IsStoreSuggestionsEnabled'  = 0
+        'IsDynamicSearchBoxEnabled'  = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Search' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Search' -Values @{
         'BackgroundAppGlobalToggle' = 0
+        'BingSearchEnabled'         = 0
+        'CortanaConsent'            = 0
+        'ShowCortanaButton'         = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' -Values @{
         'GlobalUserDisabled' = 1
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Start' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Start' -Values @{
         'HideUserInformation' = 1
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Start\Companions\Microsoft.YourPhone_8wekyb3d8bbwe' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Start\Companions\Microsoft.YourPhone_8wekyb3d8bbwe' -Values @{
         'IsEnabled' = 0
     }
 
     # Télémétrie / vie privée côté utilisateur
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo' -Values @{
         'Enabled' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Privacy' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Privacy' -Values @{
         'TailoredExperiencesWithDiagnosticDataEnabled' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy' -Values @{
         'HasAccepted' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Input\TIPC' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Input\TIPC' -Values @{
         'Enabled' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\InputPersonalization' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\InputPersonalization' -Values @{
         'RestrictImplicitInkCollection'  = 1
         'RestrictImplicitTextCollection' = 1
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\InputPersonalization\TrainedDataStore' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\InputPersonalization\TrainedDataStore' -Values @{
         'HarvestContacts' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Personalization\Settings' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Personalization\Settings' -Values @{
         'AcceptedPrivacyPolicy' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Siuf\Rules' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Siuf\Rules' -Values @{
         'NumberOfSIUFInPeriod' = 0
     }
-    Remove-RegValueOp -Hive HKCU -Path 'Software\Microsoft\Siuf\Rules' -Name 'PeriodInNanoSeconds'
-    Add-MultiRegValues -Hive HKCU -Path 'Control Panel\International\User Profile' -Values @{
+    Add-RegValueDeletion -Hive HKCU -Path 'Software\Microsoft\Siuf\Rules' -Name 'PeriodInNanoSeconds'
+    Add-RegValueSet -Hive HKCU -Path 'Control Panel\International\User Profile' -Values @{
         'HttpAcceptLanguageOptOut' = 1
     }
 
     # Game Bar / Game DVR
-    Add-MultiRegValues -Hive HKCU -Path 'System\GameConfigStore' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'System\GameConfigStore' -Values @{
         'GameDVR_Enabled' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\GameDVR' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\GameDVR' -Values @{
         'AppCaptureEnabled' = 0
     }
-    Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\GameBar' -Values @{
+    Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\GameBar' -Values @{
         'UseNexusForGameBarEnabled' = 0
     }
 
     # Effets visuels (optionnel)
     if ($PerformanceVisuals) {
-        Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Values @{
+        Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Values @{
             'EnableTransparency' = 0
         }
-        Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -Values @{
-            'TaskbarAnimations' = 0
+        Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -Values @{
+            'TaskbarAnimations'           = 0
+            'ShouldPrelaunchFileExplorer' = 0
         }
-        Add-MultiRegValues -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Values @{
+        Add-RegValueSet -Hive HKCU -Path 'Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' -Values @{
             'VisualFXSetting' = 2
         }
-        Add-MultiRegValues -Hive HKCU -Path 'Control Panel\Desktop' -Values @{
+        Add-RegValueSet -Hive HKCU -Path 'Control Panel\Desktop' -Values @{
             'MenuShowDelay' = '0'
         }
-        Add-MultiRegValues -Hive HKCU -Path 'Control Panel\Desktop\WindowMetrics' -Values @{
+        Add-RegValueSet -Hive HKCU -Path 'Control Panel\Desktop\WindowMetrics' -Values @{
             'MinAnimate' = '0'
         }
     }
@@ -624,8 +858,12 @@ function Build-RegistryPlan {
 # ============================================================================
 #  Services et tâches planifiées
 # ============================================================================
-function Add-ServiceOperations {
-    # Start : 4 = Désactivé, 3 = Manuel
+function Add-ServiceOperation {
+    param([string[]]$AvailableServices)
+
+    $script:ServicesToChange.Clear()
+
+    # Start : 4 = Désactivé, 3 = Manuel. Aucun service protégé ne peut figurer ici (voir invariants).
     $services = @(
         @{ Name = 'DiagTrack';           Start = 4 }, # Expériences des utilisateurs connectés et télémétrie
         @{ Name = 'dmwappushservice';    Start = 4 }, # Routage des messages WAP Push
@@ -638,29 +876,64 @@ function Add-ServiceOperations {
         @{ Name = 'WSAIFabricSvc';       Start = 3 }  # Service IA Windows (manuel, non lancé)
     )
 
+    # -AvailableServices permet aux tests de s'affranchir des services réellement installés.
+    $lookup = $null
+    if ($null -ne $AvailableServices) {
+        $lookup = @{}
+        foreach ($available in @($AvailableServices)) { $lookup[[string]$available] = $true }
+    }
+
     foreach ($svc in $services) {
-        if (-not (Get-Service -Name $svc.Name -ErrorAction SilentlyContinue)) { continue }
+        if (Test-IsProtectedService -Name $svc.Name) {
+            Write-Log "Service protégé ignoré : $($svc.Name)" WARN
+            continue
+        }
+        if ($null -ne $lookup) {
+            if (-not $lookup.ContainsKey([string]$svc.Name)) { continue }
+        }
+        elseif (-not (Get-Service -Name $svc.Name -ErrorAction SilentlyContinue)) {
+            continue
+        }
         Add-RegValue -Hive HKLM -Path "SYSTEM\CurrentControlSet\Services\$($svc.Name)" -Name 'Start' -Value ([int]$svc.Start)
         $script:ServicesToChange.Add([pscustomobject]@{ Name = $svc.Name; Start = [int]$svc.Start })
     }
 }
 
 $script:TelemetryTasks = @(
+    # Application Experience / compatibilité et télémétrie
     @{ Path = '\Microsoft\Windows\Application Experience\';                  Name = 'Microsoft Compatibility Appraiser' },
     @{ Path = '\Microsoft\Windows\Application Experience\';                  Name = 'Microsoft Compatibility Appraiser Exp' },
     @{ Path = '\Microsoft\Windows\Application Experience\';                  Name = 'ProgramDataUpdater' },
     @{ Path = '\Microsoft\Windows\Application Experience\';                  Name = 'StartupAppTask' },
+    @{ Path = '\Microsoft\Windows\Application Experience\';                  Name = 'MareBackup' },
+    @{ Path = '\Microsoft\Windows\Application Experience\';                  Name = 'PcaPatchDbTask' },
+    @{ Path = '\Microsoft\Windows\Application Experience\';                  Name = 'SdbinstMergeDbTask' },
+    # Expérience client, diagnostic, erreurs
     @{ Path = '\Microsoft\Windows\Customer Experience Improvement Program\'; Name = 'Consolidator' },
     @{ Path = '\Microsoft\Windows\Customer Experience Improvement Program\'; Name = 'UsbCeip' },
     @{ Path = '\Microsoft\Windows\DiskDiagnostic\';                          Name = 'Microsoft-Windows-DiskDiagnosticDataCollector' },
     @{ Path = '\Microsoft\Windows\Autochk\';                                 Name = 'Proxy' },
     @{ Path = '\Microsoft\Windows\Feedback\Siuf\';                           Name = 'DmClient' },
     @{ Path = '\Microsoft\Windows\Feedback\Siuf\';                           Name = 'DmClientOnScenarioDownload' },
-    @{ Path = '\Microsoft\Windows\Maps\';                                    Name = 'MapsToastTask' },
-    @{ Path = '\Microsoft\Windows\Maps\';                                    Name = 'MapsUpdateTask' },
     @{ Path = '\Microsoft\Windows\Windows Error Reporting\';                 Name = 'QueueReporting' },
     @{ Path = '\Microsoft\Windows\PerformanceTrace\';                        Name = 'ShowFeedbackToast' },
-    @{ Path = '\Microsoft\Windows\Sustainability\';                          Name = 'SustainabilityTelemetry' }
+    @{ Path = '\Microsoft\Windows\Sustainability\';                          Name = 'SustainabilityTelemetry' },
+    # Recensement de l'appareil et localisation
+    @{ Path = '\Microsoft\Windows\Device Information\';                      Name = 'Device' },
+    @{ Path = '\Microsoft\Windows\Device Information\';                      Name = 'Device User' },
+    @{ Path = '\Microsoft\Windows\Location\';                                Name = 'WindowsActionDialog' },
+    @{ Path = '\Microsoft\Windows\Maps\';                                    Name = 'MapsToastTask' },
+    @{ Path = '\Microsoft\Windows\Maps\';                                    Name = 'MapsUpdateTask' },
+    # Pré-création d'objets COM cachés (SYSTEM) et cache OneSettings
+    @{ Path = '\Microsoft\Windows\CloudExperienceHost\';                     Name = 'CreateObjectTask' },
+    @{ Path = '\Microsoft\Windows\Shell\';                                   Name = 'CreateObjectTask' },
+    @{ Path = '\Microsoft\Windows\Flighting\OneSettings\';                   Name = 'RefreshCache' },
+    # Données d'usage des fonctionnalités (les tâches ReconcileFeatures, ReconcileConfigs et
+    # SafeguardsReconciliation sont volontairement conservées pour les déploiements et protections de mise à jour).
+    @{ Path = '\Microsoft\Windows\Flighting\FeatureConfig\';                 Name = 'UsageDataReporting' },
+    @{ Path = '\Microsoft\Windows\Flighting\FeatureConfig\';                 Name = 'UsageDataFlushing' },
+    @{ Path = '\Microsoft\Windows\Flighting\FeatureConfig\';                 Name = 'UsageDataReceiver' },
+    @{ Path = '\Microsoft\Windows\Flighting\FeatureConfig\';                 Name = 'GovernedFeatureUsageProcessing' }
 )
 
 # ============================================================================
@@ -684,7 +957,7 @@ function Get-RegistryProviderPath {
     return "Registry::$root\$Path"
 }
 
-function Set-RegValueOnPath {
+function Write-RegValueOnPath {
     param(
         [Parameter(Mandatory = $true)][string]$RegPath,
         [Parameter(Mandatory = $true)][string]$Name,
@@ -698,7 +971,7 @@ function Set-RegValueOnPath {
     $null = New-ItemProperty -LiteralPath $RegPath -Name $Name -PropertyType $Type -Value $Value -Force -ErrorAction Stop
 }
 
-function Remove-RegValueOnPath {
+function Clear-RegValueOnPath {
     param(
         [Parameter(Mandatory = $true)][string]$RegPath,
         [Parameter(Mandatory = $true)][string]$Name
@@ -713,17 +986,36 @@ function Remove-RegValueOnPath {
 
 function Mount-DefaultUserHive {
     $hiveFile = "$env:SystemDrive\Users\Default\NTUSER.DAT"
+    $hiveKey = "HKU\$($script:DefaultHiveKey)"
+
     if (-not (Test-Path -LiteralPath $hiveFile)) {
         Write-Log "Profil par défaut introuvable ($hiveFile) : les réglages HKCU ne seront pas appliqués aux nouveaux comptes." WARN
         return $false
     }
+
+    # Ruche résiduelle d'une exécution interrompue : tenter de la décharger avant de continuer.
     if (Test-Path -LiteralPath "Registry::HKEY_USERS\$($script:DefaultHiveKey)") {
-        Write-Log "La clé HKU\$($script:DefaultHiveKey) existe déjà : profil par défaut non chargé." WARN
-        return $false
+        Write-Log "Ruche résiduelle HKU\$($script:DefaultHiveKey) détectée : tentative de déchargement..." WARN
+        $unloaded = $false
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+            $unloadOutput = & reg.exe unload $hiveKey 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                $unloaded = $true
+                break
+            }
+            Start-Sleep -Milliseconds (400 * $attempt)
+        }
+        if (-not $unloaded) {
+            Write-Log "Impossible de décharger la ruche résiduelle HKU\$($script:DefaultHiveKey) ($($unloadOutput -join ' ')) : profil par défaut non chargé." WARN
+            return $false
+        }
+        Write-Log "Ruche résiduelle HKU\$($script:DefaultHiveKey) déchargée." INFO
     }
 
     try {
-        $output = & reg.exe load "HKU\$($script:DefaultHiveKey)" $hiveFile 2>&1
+        $output = & reg.exe load $hiveKey $hiveFile 2>&1
         if ($LASTEXITCODE -ne 0) {
             Write-Log "Impossible de charger le profil par défaut : $($output -join ' ')." WARN
             return $false
@@ -738,35 +1030,38 @@ function Mount-DefaultUserHive {
 }
 
 function Dismount-DefaultUserHive {
-    if (-not $script:DefaultHiveMounted) { return }
+    param([int]$MaxAttempts = 3)
 
-    [GC]::Collect()
-    [GC]::WaitForPendingFinalizers()
-    $output = & reg.exe unload "HKU\$($script:DefaultHiveKey)" 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Start-Sleep -Milliseconds 700
+    if (-not $script:DefaultHiveMounted) { return $true }
+
+    $hiveKey = "HKU\$($script:DefaultHiveKey)"
+    $output = @()
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         [GC]::Collect()
         [GC]::WaitForPendingFinalizers()
-        $output = & reg.exe unload "HKU\$($script:DefaultHiveKey)" 2>&1
+        $output = & reg.exe unload $hiveKey 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            $script:DefaultHiveMounted = $false
+            Write-Log "Profil par défaut déchargé." OK
+            return $true
+        }
+        Start-Sleep -Milliseconds (500 * $attempt)
     }
 
-    if ($LASTEXITCODE -eq 0) {
-        $script:DefaultHiveMounted = $false
-        Write-Log "Profil par défaut déchargé." OK
-    }
-    else {
-        Write-Log "Impossible de décharger le profil par défaut ($($output -join ' ')). Un redémarrage sera nécessaire pour libérer la ruche." WARN
-    }
+    Write-Log "Impossible de décharger le profil par défaut ($($output -join ' ')). Un redémarrage sera nécessaire pour libérer la ruche." WARN
+    return $false
 }
 
 function Invoke-RegistryPlan {
     param(
         [Parameter(Mandatory = $true)][object[]]$Ops,
-        [bool]$ApplyToDefaultHive = $true
+        [bool]$ApplyToDefaultHive = $true,
+        [switch]$DryRun
     )
 
     $ok = 0; $fail = 0; $defOk = 0; $defFail = 0
     $mounted = $false
+    $dismounted = $true
 
     if (-not $DryRun -and $ApplyToDefaultHive) {
         $mounted = Mount-DefaultUserHive
@@ -774,6 +1069,10 @@ function Invoke-RegistryPlan {
 
     try {
         foreach ($op in $Ops) {
+            if (Test-IsForbiddenRegistryOperation -Hive ([string]$op.Hive) -Path ([string]$op.Path) -Name ([string]$op.Name)) {
+                Write-Log ("Opération registre interdite ignorée : {0}\{1} :: {2}" -f $op.Hive, $op.Path, $op.Name) WARN
+                continue
+            }
             $targets = New-Object 'System.Collections.Generic.List[object]'
             if ($op.Hive -eq 'HKCU') {
                 $targets.Add([pscustomobject]@{ Path = (Get-RegistryProviderPath -Hive 'HKCU' -Path $op.Path); IsDefault = $false })
@@ -798,10 +1097,10 @@ function Invoke-RegistryPlan {
 
                 try {
                     if ($op.Action -eq 'Set') {
-                        Set-RegValueOnPath -RegPath $target.Path -Name $op.Name -Type $op.Type -Value $op.Value
+                        Write-RegValueOnPath -RegPath $target.Path -Name $op.Name -Type $op.Type -Value $op.Value
                     }
                     else {
-                        Remove-RegValueOnPath -RegPath $target.Path -Name $op.Name
+                        Clear-RegValueOnPath -RegPath $target.Path -Name $op.Name
                     }
 
                     if ($target.IsDefault) { $defOk++ } else { $ok++ }
@@ -816,10 +1115,17 @@ function Invoke-RegistryPlan {
         }
     }
     finally {
-        if ($mounted) { Dismount-DefaultUserHive }
+        if ($mounted) { $dismounted = Dismount-DefaultUserHive }
     }
 
-    return [pscustomobject]@{ Ok = $ok; Fail = $fail; DefaultOk = $defOk; DefaultFail = $defFail }
+    return [pscustomobject]@{
+        Ok                    = $ok
+        Fail                  = $fail
+        DefaultOk             = $defOk
+        DefaultFail           = $defFail
+        DefaultProfileApplied = $mounted
+        DefaultHiveReleased   = $dismounted
+    }
 }
 
 # ============================================================================
@@ -911,7 +1217,9 @@ Autres moyens de retour arrière :
 #  Point de restauration
 # ============================================================================
 function New-SystemRestorePoint {
-    if ($SkipRestorePoint) {
+    param([switch]$Skip)
+
+    if ($Skip) {
         Write-Log "Point de restauration ignoré (-SkipRestorePoint). La sauvegarde du registre reste disponible." INFO
         return
     }
@@ -936,11 +1244,15 @@ function New-SystemRestorePoint {
 # ============================================================================
 #  Services
 # ============================================================================
-function Invoke-ServiceChanges {
+function Invoke-ServiceChange {
     param([object[]]$Services)
 
     $changed = 0; $failed = 0
     foreach ($svc in $Services) {
+        if (Test-IsProtectedService -Name ([string]$svc.Name)) {
+            Write-Log "Service protégé ignoré : $($svc.Name)" WARN
+            continue
+        }
         $startup = if ($svc.Start -eq 4) { 'Disabled' } else { 'Manual' }
         try {
             Set-Service -Name $svc.Name -StartupType $startup -ErrorAction Stop
@@ -970,7 +1282,7 @@ function Invoke-ServiceChanges {
 # ============================================================================
 #  Tâches planifiées
 # ============================================================================
-function Disable-TelemetryTasks {
+function Disable-TelemetryTask {
     $allTasks = @{}
     try {
         foreach ($found in @(Get-ScheduledTask -ErrorAction Stop)) {
@@ -986,6 +1298,10 @@ function Disable-TelemetryTasks {
     $disabledTasks = New-Object 'System.Collections.Generic.List[object]'
     foreach ($task in $script:TelemetryTasks) {
         $fullName = "$($task.Path)$($task.Name)"
+        if (Test-IsProtectedTask -Path ([string]$task.Path) -Name ([string]$task.Name)) {
+            Write-Log "Tâche planifiée protégée ignorée : $fullName" WARN
+            continue
+        }
         if (-not $allTasks.ContainsKey($fullName)) {
             Write-Detail "Tâche absente : $fullName"
             continue
@@ -1031,14 +1347,65 @@ function Disable-TelemetryTasks {
 #  Applications
 # ============================================================================
 function Test-IsKeptByPattern {
-    param([string]$Name)
-    foreach ($pattern in $script:KeepPatterns) {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [AllowEmptyCollection()][string[]]$Patterns = @()
+    )
+    foreach ($pattern in @($Patterns)) {
         if ($Name -like $pattern) { return $true }
     }
-    foreach ($pattern in $script:ProtectedAppPatterns) {
-        if ($Name -like $pattern) { return $true }
+    return (Test-IsProtectedApp -Name $Name)
+}
+
+function ConvertTo-KeepPatternList {
+    # Accepte aussi "A,B" via powershell.exe -File, supprime les espaces et les doublons.
+    param([string[]]$Entries = @())
+
+    $patterns = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry) { continue }
+        foreach ($part in ([string]$entry -split ',')) {
+            $trimmed = $part.Trim()
+            if ($trimmed) { $patterns.Add($trimmed) }
+        }
+    }
+    return @($patterns | Select-Object -Unique)
+}
+
+function Test-IsStoreKept {
+    param(
+        [switch]$KeepStore,
+        [string[]]$KeepPatterns = @()
+    )
+    if ($KeepStore) { return $true }
+    foreach ($pattern in @($KeepPatterns)) {
+        if ('Microsoft.WindowsStore' -like $pattern) { return $true }
     }
     return $false
+}
+
+function Get-TargetAppList {
+    param(
+        [string[]]$KeepPatterns = @(),
+        [switch]$KeepStore,
+        [switch]$RemoveEssentials
+    )
+
+    $targets = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($name in $script:CoreBloatApps) {
+        if (-not (Test-IsKeptByPattern -Name $name -Patterns $KeepPatterns)) { $targets.Add($name) }
+    }
+    if ($RemoveEssentials) {
+        foreach ($name in $script:EssentialApps) {
+            if (-not (Test-IsKeptByPattern -Name $name -Patterns $KeepPatterns)) { $targets.Add($name) }
+        }
+    }
+    if (-not $KeepStore) {
+        foreach ($name in $script:StoreApps) {
+            if (-not (Test-IsKeptByPattern -Name $name -Patterns $KeepPatterns)) { $targets.Add($name) }
+        }
+    }
+    return @($targets | Select-Object -Unique)
 }
 
 function Get-ProvisionedPackageBaseName {
@@ -1081,7 +1448,7 @@ function Get-AppInventory {
     return [pscustomobject]@{ Installed = $installed; Provisioned = $provisioned }
 }
 
-function Get-PresentTargetApps {
+function Get-PresentTargetApp {
     param([object]$Inventory)
     $present = @()
     $present += @($Inventory.Installed | ForEach-Object { $_.Name } | Where-Object { $script:TargetApps -contains $_ })
@@ -1089,7 +1456,7 @@ function Get-PresentTargetApps {
     return @($present | Sort-Object -Unique)
 }
 
-function Remove-TargetApps {
+function Remove-TargetApp {
     Write-Log "Suppression des applications ciblées..." STEP
     $before = Get-AppInventory -IncludeProvisioned:$script:IsAdmin
 
@@ -1102,6 +1469,10 @@ function Remove-TargetApps {
     $removedInstalled = 0; $failedInstalled = 0
 
     foreach ($pkg in $installedMatches) {
+        if (Test-IsProtectedApp -Name ([string]$pkg.Name)) {
+            Write-Log "Application protégée ignorée : $($pkg.Name)" WARN
+            continue
+        }
         $done = $false
         try {
             Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop
@@ -1133,6 +1504,11 @@ function Remove-TargetApps {
     )
     $removedProvisioned = 0; $failedProvisioned = 0
     foreach ($pkg in $provisionedMatches) {
+        $baseName = Get-ProvisionedPackageBaseName -PackageName ([string]$pkg.PackageName)
+        if (Test-IsProtectedApp -Name $baseName) {
+            Write-Log "Paquet provisionné protégé ignoré : $($pkg.PackageName)" WARN
+            continue
+        }
         try {
             Remove-AppxProvisionedPackage -Online -PackageName $pkg.PackageName -AllUsers -ErrorAction Stop | Out-Null
             $removedProvisioned++
@@ -1147,8 +1523,8 @@ function Remove-TargetApps {
 
     # 3) Vérification
     $after = Get-AppInventory -IncludeProvisioned:$script:IsAdmin
-    $remainingInstalled = @($after.Installed | ForEach-Object { $_.Name } | Where-Object { $script:TargetApps -contains $_ } | Sort-Object -Unique)
-    $remainingProvisioned = @($after.Provisioned | ForEach-Object { Get-ProvisionedPackageBaseName -PackageName $_.PackageName } | Where-Object { $script:TargetApps -contains $_ } | Sort-Object -Unique)
+    $remainingInstalled = @($after.Installed | ForEach-Object { $_.Name } | Where-Object { ($script:TargetApps -contains $_) -and -not (Test-IsProtectedApp -Name $_) } | Sort-Object -Unique)
+    $remainingProvisioned = @($after.Provisioned | ForEach-Object { Get-ProvisionedPackageBaseName -PackageName $_.PackageName } | Where-Object { ($script:TargetApps -contains $_) -and -not (Test-IsProtectedApp -Name $_) } | Sort-Object -Unique)
 
     if ($remainingInstalled.Count -gt 0) {
         Write-Log ("Applications encore présentes pour au moins un compte : {0}" -f ($remainingInstalled -join ', ')) WARN
@@ -1177,7 +1553,9 @@ function Remove-TargetApps {
 #  OneDrive
 # ============================================================================
 function Remove-OneDriveClient {
-    if ($script:KeepOneDrive) {
+    param([switch]$KeepOneDrive)
+
+    if ($KeepOneDrive) {
         Write-Log "OneDrive conservé (-KeepOneDrive) : désinstallation et stratégies de blocage ignorées." INFO
         return
     }
@@ -1223,6 +1601,10 @@ function Remove-OneDriveClient {
     try {
         $oneDriveTasks = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -like '*OneDrive*' -or $_.TaskPath -like '*OneDrive*' })
         foreach ($task in $oneDriveTasks) {
+            if (Test-IsProtectedTask -Path ([string]$task.TaskPath) -Name ([string]$task.TaskName)) {
+                Write-Log "Tâche planifiée protégée ignorée : $($task.TaskPath)$($task.TaskName)" WARN
+                continue
+            }
             try {
                 Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Confirm:$false -ErrorAction Stop
                 Write-Log "Tâche OneDrive supprimée : $($task.TaskPath)$($task.TaskName)" INFO
@@ -1252,270 +1634,330 @@ function Remove-OneDriveClient {
 }
 
 # ============================================================================
+#  Journalisation du plan
+# ============================================================================
+function Write-DebloatPlan {
+    param(
+        [AllowEmptyCollection()][string[]]$TargetApps = @(),
+        [object[]]$Services = @(),
+        [object[]]$RegistryOps = @(),
+        [object[]]$Tasks = @()
+    )
+
+    Write-Detail ("Applications ciblées ({0}) : {1}" -f @($TargetApps).Count, (@($TargetApps) -join ', '))
+    foreach ($svc in @($Services)) {
+        $label = if ([int]$svc.Start -eq 4) { 'désactivé' } else { 'manuel' }
+        Write-Detail ("Service prévu : {0} -> démarrage {1} ({2})" -f $svc.Name, $svc.Start, $label)
+    }
+    foreach ($task in @($Tasks)) {
+        Write-Detail ("Tâche prévue : {0}{1}" -f $task.Path, $task.Name)
+    }
+    foreach ($op in @($RegistryOps)) {
+        if ($op.Action -eq 'Set') {
+            Write-Detail ("Registre prévu : Set {0}\{1} :: {2} = {3} ({4})" -f $op.Hive, $op.Path, $op.Name, $op.Value, $op.Type)
+        }
+        else {
+            Write-Detail ("Registre prévu : Delete {0}\{1} :: {2}" -f $op.Hive, $op.Path, $op.Name)
+        }
+    }
+    Write-Detail "Fin du plan détaillé."
+}
+
+# ============================================================================
 #  Programme principal
 # ============================================================================
-try {
-    Write-Host ''
-    Write-Host '======================================================================' -ForegroundColor Cyan
-    Write-Host '  Windows 11 Enterprise -> configuration proche IoT Enterprise LTSC' -ForegroundColor Cyan
-    Write-Host '======================================================================' -ForegroundColor Cyan
-    Write-Host ''
+function Invoke-EnterpriseLTSCDebloat {
+    [CmdletBinding()]
+    param(
+        [switch]$DryRun,
+        [switch]$Force,
+        [switch]$SkipRestorePoint,
+        [switch]$KeepStore,
+        [switch]$KeepOneDrive,
+        [switch]$RemoveEssentials,
+        [switch]$PerformanceVisuals,
+        [string[]]$KeepApps = @()
+    )
 
-    if ($PSVersionTable.PSVersion.Major -lt 5) {
-        Write-Log "Windows PowerShell 5.1 ou supérieur est requis." ERROR
-        exit 1
-    }
-
-    if ($PSVersionTable.PSEdition -eq 'Core') {
-        Write-Log "PowerShell 7 (pwsh) détecté : ce script doit être exécuté avec Windows PowerShell 5.1 (powershell.exe), car les commandes Appx ne sont pas fiables sous PowerShell 7." ERROR
-        Write-Host '  Chemin : %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe' -ForegroundColor Yellow
-        exit 1
-    }
-
-    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
-        if (-not $DryRun) {
-            Write-Log "PowerShell 32 bits détecté. Relancez le script avec le PowerShell 64 bits (par défaut depuis le menu Démarrer) pour éviter les redirections de registre." ERROR
-            Write-Host '  Chemin 64 bits : %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe' -ForegroundColor Yellow
-            exit 1
-        }
-        Write-Log "DryRun en PowerShell 32 bits : les modifications réelles nécessiteront PowerShell 64 bits." WARN
-    }
-
-    $script:IsAdmin = Test-IsAdministrator
-    $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-    $currentVersion = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
-    $editionId = [string]$currentVersion.EditionID
-    $build = [int]$os.BuildNumber
-
-    Write-Log "Système : $($os.Caption) | Édition : $editionId | Build : $build.$($currentVersion.UBR) | PowerShell : $($PSVersionTable.PSVersion)" INFO
-
-    if ($build -lt 22000) {
-        Write-Log "Ce script cible Windows 11 (build 22000 ou supérieur). Build détecté : $build." ERROR
-        exit 1
-    }
-
-    $allowedEditions = @('Enterprise', 'EnterpriseN', 'EnterpriseS', 'EnterpriseSN', 'IoTEnterprise', 'IoTEnterpriseS', 'IoTEnterpriseSN', 'Education', 'EducationN')
-    if ($allowedEditions -notcontains $editionId) {
-        Write-Log "Édition non prise en charge : '$editionId'. Ce script cible Windows 11 Enterprise, Enterprise LTSC, IoT Enterprise LTSC ou Education." ERROR
-        exit 1
-    }
-
-    if ($editionId -match 'S$' -or $editionId -like 'IoT*') {
-        Write-Log "Cette édition est déjà de type LTSC/IoT LTSC : le script retirera surtout les applis ajoutées et appliquera les réglages LTSC." INFO
-    }
-
-    if (-not $script:IsAdmin -and -not $DryRun) {
-        Write-Host ''
-        Write-Log "Ce script doit être exécuté dans une console PowerShell élevée (Administrateur)." ERROR
-        Write-Host '  Clic droit sur PowerShell > Exécuter en tant qu''administrateur, puis relancez le script.' -ForegroundColor Yellow
-        Write-Host '  Pour prévisualiser sans élévation : .\Invoke-EnterpriseLTSCDebloat.ps1 -DryRun' -ForegroundColor Yellow
-        exit 1
-    }
-
-    if (-not $script:IsAdmin -and $DryRun) {
-        Write-Log "DryRun sans élévation : inventaire limité au compte courant, paquets provisionnés non visibles." WARN
-    }
-
-    # Liste des motifs à conserver (accepte aussi "A,B" via powershell.exe -File)
-    $keepPatternsList = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($entry in @($KeepApps)) {
-        if ($null -eq $entry) { continue }
-        foreach ($part in ([string]$entry -split ',')) {
-            $trimmed = $part.Trim()
-            if ($trimmed) { $keepPatternsList.Add($trimmed) }
-        }
-    }
-    $script:KeepPatterns = @($keepPatternsList | Select-Object -Unique)
-    $keepStoreEffective = $KeepStore
-    if (-not $keepStoreEffective) {
-        foreach ($pattern in $script:KeepPatterns) {
-            if ('Microsoft.WindowsStore' -like $pattern) { $keepStoreEffective = $true; break }
-        }
-    }
-
-    $targets = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($name in $script:CoreBloatApps) {
-        if (-not (Test-IsKeptByPattern -Name $name)) { $targets.Add($name) }
-    }
-    if ($RemoveEssentials) {
-        foreach ($name in $script:EssentialApps) {
-            if (-not (Test-IsKeptByPattern -Name $name)) { $targets.Add($name) }
-        }
-    }
-    if (-not $keepStoreEffective) {
-        foreach ($name in $script:StoreApps) {
-            if (-not (Test-IsKeptByPattern -Name $name)) { $targets.Add($name) }
-        }
-    }
-    $script:TargetApps = @($targets | Select-Object -Unique)
-
-    # Construction du plan registre / services
-    Build-RegistryPlan
-    Add-ServiceOperations
-
-    Write-Host ''
-    Write-Log ("Plan : {0} applications ciblées | {1} opérations registre | {2} services | {3} tâches planifiées." -f $script:TargetApps.Count, $script:RegOps.Count, $script:ServicesToChange.Count, $script:TelemetryTasks.Count) INFO
-    Write-Log ("Microsoft Store : {0} | OneDrive : {1} | Accessoires : {2} | Effets visuels : {3}" -f $(if ($keepStoreEffective) { 'conservé' } else { 'retiré' }), $(if ($KeepOneDrive) { 'conservé' } else { 'retiré' }), $(if ($RemoveEssentials) { 'retirés' } else { 'conservés' }), $(if ($PerformanceVisuals) { 'allégés' } else { 'par défaut' })) INFO
-
-    # ------------------------------------------------------------------
-    #  Mode simulation
-    # ------------------------------------------------------------------
-    if ($DryRun) {
-        Write-Host ''
-        Write-Log "MODE DRY-RUN : aucune modification ne sera effectuée." DRYRUN
-        Write-Log ("Applications ciblées ({0}) : {1}" -f $script:TargetApps.Count, ($script:TargetApps -join ', ')) DRYRUN
-
-        $inventory = Get-AppInventory -IncludeProvisioned:$script:IsAdmin
-        $present = @(Get-PresentTargetApps -Inventory $inventory)
-        if ($present.Count -gt 0) {
-            Write-Log ("  Présentes maintenant ({0}) : {1}" -f $present.Count, ($present -join ', ')) DRYRUN
-        }
-        else {
-            Write-Log "  Aucune application ciblée présente dans l'inventaire accessible." DRYRUN
-        }
-        if (-not $script:IsAdmin) {
-            Write-Log "  Les paquets provisionnés ne sont pas visibles sans élévation (relancez en admin pour l'inventaire complet)." DRYRUN
-        }
-
-        $keyCount = @($script:RegOps | ForEach-Object { '{0}\{1}' -f $_.Hive, $_.Path } | Sort-Object -Unique).Count
-        Write-Log ("Registre : {0} opérations sur {1} clés (les opérations HKCU visent aussi le profil par défaut)." -f $script:RegOps.Count, $keyCount) DRYRUN
-        Write-Log ("Services à configurer : {0}" -f ((@($script:ServicesToChange | ForEach-Object { "$($_.Name) (Start=$($_.Start))" })) -join ', ')) DRYRUN
-
-        $existingTasks = @()
-        try {
-            $map = @{}
-            foreach ($t in @(Get-ScheduledTask -ErrorAction Stop)) { $map["$($t.TaskPath)$($t.TaskName)"] = $t.State }
-            foreach ($t in $script:TelemetryTasks) {
-                $full = "$($t.Path)$($t.Name)"
-                if ($map.ContainsKey($full) -and $map[$full] -ne 'Disabled') { $existingTasks += $full }
-            }
-        }
-        catch { }
-        Write-Log ("Tâches planifiées qui seraient désactivées ({0}) : {1}" -f $existingTasks.Count, $(if ($existingTasks.Count -gt 0) { $existingTasks -join ', ' } else { 'aucune' })) DRYRUN
-
-        if ($KeepOneDrive) {
-            Write-Log "OneDrive : conservé." DRYRUN
-        }
-        else {
-            Write-Log "OneDrive : désinstallation via OneDriveSetup.exe /uninstall, nettoyage des tâches et blocage de synchronisation." DRYRUN
-        }
-        Write-Log "DryRun terminé. Relancez sans -DryRun dans une console élevée pour appliquer." DRYRUN
-        exit 0
-    }
-
-    # ------------------------------------------------------------------
-    #  Confirmation
-    # ------------------------------------------------------------------
-    if (-not $Force) {
-        Write-Host ''
-        Write-Host 'Cette opération va notamment :' -ForegroundColor Yellow
-        Write-Host ("  - retirer {0} applications ciblées (dont {1})" -f $script:TargetApps.Count, $(if ($keepStoreEffective) { 'hors Microsoft Store' } else { 'le Microsoft Store' })) -ForegroundColor Yellow
-        if (-not $KeepOneDrive) { Write-Host '  - désinstaller OneDrive (sans supprimer vos fichiers)' -ForegroundColor Yellow }
-        Write-Host '  - modifier des stratégies, services et tâches planifiées' -ForegroundColor Yellow
-        Write-Host '  - créer un point de restauration et une sauvegarde du registre' -ForegroundColor Yellow
-        Write-Host ''
-        try {
-            $answer = Read-Host 'Tapez OUI pour continuer (ou -Force pour éviter cette question)'
-        }
-        catch {
-            $answer = ''
-        }
-        if ($answer -notmatch '^(o|oui|y|yes)$') {
-            Write-Log "Opération annulée. Aucune modification effectuée." INFO
-            exit 0
-        }
-    }
-
-    # ------------------------------------------------------------------
-    #  Dossiers de log et de sauvegarde
-    # ------------------------------------------------------------------
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $baseDir = Join-Path $env:ProgramData 'EnterpriseLTSC-Debloat'
-    $logDir = Join-Path $baseDir 'Logs'
-    $backupDir = Join-Path $baseDir "Backup\$stamp"
+    $script:LogPath = $null
+    $script:BackupDir = $null
+    $script:WarningCount = 0
+    $script:ErrorCount = 0
+    $script:DefaultHiveMounted = $false
+    $script:RegOps.Clear()
+    $script:ServicesToChange.Clear()
 
     try {
-        New-Item -ItemType Directory -Path $logDir -Force -ErrorAction Stop | Out-Null
-        New-Item -ItemType Directory -Path $backupDir -Force -ErrorAction Stop | Out-Null
+        Write-Host ''
+        Write-Host '======================================================================' -ForegroundColor Cyan
+        Write-Host '  Windows 11 Enterprise -> configuration proche IoT Enterprise LTSC' -ForegroundColor Cyan
+        Write-Host ("  Version {0}" -f $script:ScriptVersion) -ForegroundColor Cyan
+        Write-Host '======================================================================' -ForegroundColor Cyan
+        Write-Host ''
+
+        if ($PSVersionTable.PSVersion.Major -lt 5) {
+            Write-Log "Windows PowerShell 5.1 ou supérieur est requis." ERROR
+            exit 1
+        }
+
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            Write-Log "PowerShell 7 (pwsh) détecté : ce script doit être exécuté avec Windows PowerShell 5.1 (powershell.exe), car les commandes Appx ne sont pas fiables sous PowerShell 7." ERROR
+            Write-Host '  Chemin : %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe' -ForegroundColor Yellow
+            exit 1
+        }
+
+        if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+            if (-not $DryRun) {
+                Write-Log "PowerShell 32 bits détecté. Relancez le script avec le PowerShell 64 bits (par défaut depuis le menu Démarrer) pour éviter les redirections de registre." ERROR
+                Write-Host '  Chemin 64 bits : %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe' -ForegroundColor Yellow
+                exit 1
+            }
+            Write-Log "DryRun en PowerShell 32 bits : les modifications réelles nécessiteront PowerShell 64 bits." WARN
+        }
+
+        $script:IsAdmin = Test-IsAdministrator
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+        $currentVersion = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+        $editionId = [string]$currentVersion.EditionID
+        $build = [int]$os.BuildNumber
+
+        Write-Log "Système : $($os.Caption) | Édition : $editionId | Build : $build.$($currentVersion.UBR) | PowerShell : $($PSVersionTable.PSVersion)" INFO
+
+        if ($build -lt 22000) {
+            Write-Log "Ce script cible Windows 11 (build 22000 ou supérieur). Build détecté : $build." ERROR
+            exit 1
+        }
+
+        $allowedEditions = @('Enterprise', 'EnterpriseN', 'EnterpriseS', 'EnterpriseSN', 'IoTEnterprise', 'IoTEnterpriseS', 'IoTEnterpriseSN', 'Education', 'EducationN')
+        if ($allowedEditions -notcontains $editionId) {
+            Write-Log "Édition non prise en charge : '$editionId'. Ce script cible Windows 11 Enterprise, Enterprise LTSC, IoT Enterprise LTSC ou Education." ERROR
+            exit 1
+        }
+
+        if ($editionId -match 'S$' -or $editionId -like 'IoT*') {
+            Write-Log "Cette édition est déjà de type LTSC/IoT LTSC : le script retirera surtout les applis ajoutées et appliquera les réglages LTSC." INFO
+        }
+
+        if (-not $script:IsAdmin -and -not $DryRun) {
+            Write-Host ''
+            Write-Log "Ce script doit être exécuté dans une console PowerShell élevée (Administrateur)." ERROR
+            Write-Host '  Clic droit sur PowerShell > Exécuter en tant qu''administrateur, puis relancez le script.' -ForegroundColor Yellow
+            Write-Host '  Pour prévisualiser sans élévation : .\Invoke-EnterpriseLTSCDebloat.ps1 -DryRun' -ForegroundColor Yellow
+            exit 1
+        }
+
+        if (-not $script:IsAdmin -and $DryRun) {
+            Write-Log "DryRun sans élévation : inventaire limité au compte courant, paquets provisionnés non visibles." WARN
+        }
+
+        # Liste des motifs à conserver (accepte aussi "A,B" via powershell.exe -File)
+        $script:KeepPatterns = @(ConvertTo-KeepPatternList -Entries $KeepApps)
+        $keepStoreEffective = Test-IsStoreKept -KeepStore:$KeepStore -KeepPatterns $script:KeepPatterns
+        $script:KeepStoreEffective = $keepStoreEffective
+        $script:TargetApps = @(Get-TargetAppList -KeepPatterns $script:KeepPatterns -KeepStore:$keepStoreEffective -RemoveEssentials:$RemoveEssentials)
+
+        # Construction du plan registre / services
+        Initialize-RegistryPlan -KeepOneDrive:$KeepOneDrive -PerformanceVisuals:$PerformanceVisuals -KeepStore:$keepStoreEffective
+        Add-ServiceOperation
+
+        # Contrôle des invariants de sécurité avant toute action (y compris en DryRun)
+        try {
+            Assert-SafetyInvariant -TargetApps $script:TargetApps -Services $script:ServicesToChange.ToArray() -RegistryOps $script:RegOps.ToArray() -Tasks $script:TelemetryTasks
+        }
+        catch {
+            Write-Log $_.Exception.Message ERROR
+            exit 1
+        }
+
+        Write-Host ''
+        Write-Log ("Plan : {0} applications ciblées | {1} opérations registre | {2} services | {3} tâches planifiées." -f $script:TargetApps.Count, $script:RegOps.Count, $script:ServicesToChange.Count, $script:TelemetryTasks.Count) INFO
+        Write-Log ("Microsoft Store : {0} | OneDrive : {1} | Accessoires : {2} | Effets visuels : {3}" -f $(if ($keepStoreEffective) { 'conservé' } else { 'retiré' }), $(if ($KeepOneDrive) { 'conservé' } else { 'retiré' }), $(if ($RemoveEssentials) { 'retirés' } else { 'conservés' }), $(if ($PerformanceVisuals) { 'allégés' } else { 'par défaut' })) INFO
+        Write-Log "Contrôle des invariants de sécurité : OK (aucun composant protégé ciblé)." OK
+
+        # ------------------------------------------------------------------
+        #  Mode simulation
+        # ------------------------------------------------------------------
+        if ($DryRun) {
+            Write-Host ''
+            Write-Log "MODE DRY-RUN : aucune modification ne sera effectuée." DRYRUN
+            Write-Log ("Applications ciblées ({0}) : {1}" -f $script:TargetApps.Count, ($script:TargetApps -join ', ')) DRYRUN
+
+            $inventory = Get-AppInventory -IncludeProvisioned:$script:IsAdmin
+            $present = @(Get-PresentTargetApp -Inventory $inventory)
+            if ($present.Count -gt 0) {
+                Write-Log ("  Présentes maintenant ({0}) : {1}" -f $present.Count, ($present -join ', ')) DRYRUN
+            }
+            else {
+                Write-Log "  Aucune application ciblée présente dans l'inventaire accessible." DRYRUN
+            }
+            if (-not $script:IsAdmin) {
+                Write-Log "  Les paquets provisionnés ne sont pas visibles sans élévation (relancez en admin pour l'inventaire complet)." DRYRUN
+            }
+
+            $keyCount = @($script:RegOps | ForEach-Object { '{0}\{1}' -f $_.Hive, $_.Path } | Sort-Object -Unique).Count
+            Write-Log ("Registre : {0} opérations sur {1} clés (les opérations HKCU visent aussi le profil par défaut)." -f $script:RegOps.Count, $keyCount) DRYRUN
+            $serviceList = @($script:ServicesToChange | ForEach-Object { "$($_.Name) (Start=$($_.Start))" }) -join ', '
+            Write-Log ("Services à configurer : {0}" -f $serviceList) DRYRUN
+
+            $existingTasks = @()
+            try {
+                $map = @{}
+                foreach ($t in @(Get-ScheduledTask -ErrorAction Stop)) { $map["$($t.TaskPath)$($t.TaskName)"] = $t.State }
+                foreach ($t in $script:TelemetryTasks) {
+                    $full = "$($t.Path)$($t.Name)"
+                    if ($map.ContainsKey($full) -and $map[$full] -ne 'Disabled') { $existingTasks += $full }
+                }
+            }
+            catch {
+                Write-Detail "Impossible d'énumérer les tâches planifiées : $($_.Exception.Message)"
+            }
+            $taskLabel = if ($existingTasks.Count -gt 0) { $existingTasks -join ', ' } else { 'aucune' }
+            Write-Log ("Tâches planifiées qui seraient désactivées ({0}) : {1}" -f $existingTasks.Count, $taskLabel) DRYRUN
+
+            if ($KeepOneDrive) {
+                Write-Log "OneDrive : conservé." DRYRUN
+            }
+            else {
+                Write-Log "OneDrive : désinstallation via OneDriveSetup.exe /uninstall, nettoyage des tâches et blocage de synchronisation." DRYRUN
+            }
+            Write-Log "DryRun terminé. Relancez sans -DryRun dans une console élevée pour appliquer." DRYRUN
+            exit 0
+        }
+
+        # ------------------------------------------------------------------
+        #  Confirmation
+        # ------------------------------------------------------------------
+        if (-not $Force) {
+            Write-Host ''
+            Write-Host 'Cette opération va notamment :' -ForegroundColor Yellow
+            Write-Host ("  - retirer jusqu'à {0} applications ciblées (dont {1})" -f $script:TargetApps.Count, $(if ($keepStoreEffective) { 'hors Microsoft Store' } else { 'le Microsoft Store' })) -ForegroundColor Yellow
+            if (-not $KeepOneDrive) { Write-Host '  - désinstaller OneDrive (sans supprimer vos fichiers)' -ForegroundColor Yellow }
+            Write-Host ("  - appliquer {0} réglages registre, configurer {1} services et désactiver {2} tâches planifiées" -f $script:RegOps.Count, $script:ServicesToChange.Count, $script:TelemetryTasks.Count) -ForegroundColor Yellow
+            if ($SkipRestorePoint) {
+                Write-Host '  - sauvegarder le registre (point de restauration ignoré par -SkipRestorePoint)' -ForegroundColor Yellow
+            }
+            else {
+                Write-Host '  - tenter un point de restauration et sauvegarder le registre' -ForegroundColor Yellow
+            }
+            Write-Host ''
+            try {
+                $answer = Read-Host 'Tapez OUI pour continuer (ou -Force pour éviter cette question)'
+            }
+            catch {
+                $answer = ''
+            }
+            if ($answer -notmatch '^(o|oui|y|yes)$') {
+                Write-Log "Opération annulée. Aucune modification effectuée." INFO
+                exit 0
+            }
+        }
+
+        # ------------------------------------------------------------------
+        #  Dossiers de log et de sauvegarde
+        # ------------------------------------------------------------------
+        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+        $baseDir = Join-Path $env:ProgramData 'EnterpriseLTSC-Debloat'
+        $logDir = Join-Path $baseDir 'Logs'
+        $backupDir = Join-Path $baseDir "Backup\$stamp"
+
+        try {
+            New-Item -ItemType Directory -Path $logDir -Force -ErrorAction Stop | Out-Null
+            New-Item -ItemType Directory -Path $backupDir -Force -ErrorAction Stop | Out-Null
+        }
+        catch {
+            Write-Log "Impossible de créer les dossiers de travail sous $baseDir : $($_.Exception.Message)" ERROR
+            exit 1
+        }
+
+        $script:LogPath = Join-Path $logDir "debloat-$stamp.log"
+        $script:BackupDir = $backupDir
+        Write-Log "Journal : $($script:LogPath)" INFO
+        Write-Log "Sauvegarde : $backupDir" INFO
+        Write-Log ("Options : KeepStore={0} KeepStoreEffectif={1} KeepOneDrive={2} RemoveEssentials={3} PerformanceVisuals={4} SkipRestorePoint={5} Force={6} KeepApps='{7}'" -f $KeepStore, $keepStoreEffective, $KeepOneDrive, $RemoveEssentials, $PerformanceVisuals, $SkipRestorePoint, $Force, ($script:KeepPatterns -join ',')) INFO
+        Write-DebloatPlan -TargetApps $script:TargetApps -Services $script:ServicesToChange.ToArray() -RegistryOps $script:RegOps.ToArray() -Tasks $script:TelemetryTasks
+
+        # ------------------------------------------------------------------
+        #  1. Point de restauration
+        # ------------------------------------------------------------------
+        New-SystemRestorePoint -Skip:$SkipRestorePoint
+
+        # ------------------------------------------------------------------
+        #  2. Sauvegarde du registre et du profil par défaut
+        # ------------------------------------------------------------------
+        Write-Log "Sauvegarde du registre avant modification..." STEP
+        Export-RegistryBackup -Ops $script:RegOps.ToArray() -BackupDir $backupDir -IncludeDefaultProfile:$true
+
+        # ------------------------------------------------------------------
+        #  3. Registre (HKLM + HKCU + profil par défaut)
+        # ------------------------------------------------------------------
+        Write-Log "Application des stratégies et réglages registre..." STEP
+        $regResult = Invoke-RegistryPlan -Ops $script:RegOps.ToArray() -ApplyToDefaultHive:$true
+        Write-Log ("Registre : {0} valeurs appliquées, {1} échecs (profil courant) ; {2} appliquées, {3} échecs (profil par défaut)." -f $regResult.Ok, $regResult.Fail, $regResult.DefaultOk, $regResult.DefaultFail) INFO
+        if ($regResult.Fail -eq 0 -and $regResult.DefaultFail -eq 0) {
+            Write-Log "Stratégies registre appliquées." OK
+        }
+
+        # ------------------------------------------------------------------
+        #  4. Services
+        # ------------------------------------------------------------------
+        Write-Log "Configuration des services..." STEP
+        Invoke-ServiceChange -Services $script:ServicesToChange.ToArray()
+
+        # ------------------------------------------------------------------
+        #  5. Tâches planifiées
+        # ------------------------------------------------------------------
+        Write-Log "Désactivation des tâches de télémétrie..." STEP
+        Disable-TelemetryTask
+
+        # ------------------------------------------------------------------
+        #  6. Applications
+        # ------------------------------------------------------------------
+        $appResult = Remove-TargetApp
+
+        # ------------------------------------------------------------------
+        #  7. OneDrive
+        # ------------------------------------------------------------------
+        Remove-OneDriveClient -KeepOneDrive:$KeepOneDrive
+
+        # ------------------------------------------------------------------
+        #  8. Résumé final
+        # ------------------------------------------------------------------
+        Write-Host ''
+        Write-Log "===================== TERMINÉ =====================" OK
+        Write-Log ("Applications retirées : {0} installées + {1} provisionnées." -f $appResult.RemovedInstalled, $appResult.RemovedProvisioned) INFO
+        Write-Log ("Échecs applications : {0} installées + {1} provisionnées." -f $appResult.FailedInstalled, $appResult.FailedProvisioned) INFO
+        if ($appResult.RemainingInstalled.Count -gt 0 -or $appResult.RemainingProvisioned.Count -gt 0) {
+            Write-Log "Certaines applications n'ont pas pu être retirées : consultez les avertissements ci-dessus." WARN
+        }
+        if (-not $regResult.DefaultHiveReleased) {
+            Write-Log "Profil par défaut : la ruche HKU\$($script:DefaultHiveKey) n'a pas pu être déchargée ; redémarrez pour la libérer." WARN
+        }
+        elseif (-not $regResult.DefaultProfileApplied) {
+            Write-Log "Profil par défaut : réglages HKCU non appliqués (profil introuvable ou ruche indisponible, voir avertissements ci-dessus)." WARN
+        }
+        else {
+            Write-Log "Profil par défaut : réglages HKCU appliqués et ruche déchargée." OK
+        }
+        Write-Log ("Avertissements : {0} | Erreurs : {1}" -f $script:WarningCount, $script:ErrorCount) INFO
+        Write-Log "Sauvegarde : $backupDir" INFO
+        Write-Log "Journal : $($script:LogPath)" INFO
+        Write-Host ''
+        Write-Log "Déconnectez-vous et reconnectez-vous (ou redémarrez) pour appliquer complètement les réglages Démarrer/barre des tâches." INFO
+        if (-not $keepStoreEffective) {
+            Write-Log "Le Microsoft Store a été retiré (comme sur IoT LTSC). Pour le réinstaller plus tard : wsreset -i" INFO
+            Write-Log "Winget/App Installer est conservé ; les applis modernes peuvent être réinstallées via winget ou sideload MSIX." INFO
+        }
+        Write-Log "Defender, Windows Update, le pare-feu, Edge et les frameworks n'ont pas été désactivés." INFO
+        exit 0
     }
     catch {
-        Write-Log "Impossible de créer les dossiers de travail sous $baseDir : $($_.Exception.Message)" ERROR
+        Write-Log "Erreur inattendue : $($_.Exception.Message)" ERROR
+        Write-Log "Emplacement : $($_.InvocationInfo.PositionMessage)" ERROR
         exit 1
     }
-
-    $script:LogPath = Join-Path $logDir "debloat-$stamp.log"
-    $script:BackupDir = $backupDir
-    Write-Log "Journal : $($script:LogPath)" INFO
-    Write-Log "Sauvegarde : $backupDir" INFO
-    Write-Log ("Options : KeepStore={0} KeepOneDrive={1} RemoveEssentials={2} PerformanceVisuals={3} KeepApps='{4}'" -f $KeepStore, $KeepOneDrive, $RemoveEssentials, $PerformanceVisuals, ($script:KeepPatterns -join ',')) INFO
-
-    # ------------------------------------------------------------------
-    #  1. Point de restauration
-    # ------------------------------------------------------------------
-    New-SystemRestorePoint
-
-    # ------------------------------------------------------------------
-    #  2. Sauvegarde du registre et du profil par défaut
-    # ------------------------------------------------------------------
-    Write-Log "Sauvegarde du registre avant modification..." STEP
-    Export-RegistryBackup -Ops $script:RegOps -BackupDir $backupDir -IncludeDefaultProfile:$true
-
-    # ------------------------------------------------------------------
-    #  3. Registre (HKLM + HKCU + profil par défaut)
-    # ------------------------------------------------------------------
-    Write-Log "Application des stratégies et réglages registre..." STEP
-    $regResult = Invoke-RegistryPlan -Ops $script:RegOps -ApplyToDefaultHive:$true
-    Write-Log ("Registre : {0} valeurs appliquées, {1} échecs (profil courant) ; {2} appliquées, {3} échecs (profil par défaut)." -f $regResult.Ok, $regResult.Fail, $regResult.DefaultOk, $regResult.DefaultFail) INFO
-    if ($regResult.Fail -eq 0 -and $regResult.DefaultFail -eq 0) {
-        Write-Log "Stratégies registre appliquées." OK
-    }
-
-    # ------------------------------------------------------------------
-    #  4. Services
-    # ------------------------------------------------------------------
-    Write-Log "Configuration des services..." STEP
-    Invoke-ServiceChanges -Services @($script:ServicesToChange)
-
-    # ------------------------------------------------------------------
-    #  5. Tâches planifiées
-    # ------------------------------------------------------------------
-    Write-Log "Désactivation des tâches de télémétrie..." STEP
-    Disable-TelemetryTasks
-
-    # ------------------------------------------------------------------
-    #  6. Applications
-    # ------------------------------------------------------------------
-    $appResult = Remove-TargetApps
-
-    # ------------------------------------------------------------------
-    #  7. OneDrive
-    # ------------------------------------------------------------------
-    Remove-OneDriveClient
-
-    # ------------------------------------------------------------------
-    #  8. Résumé final
-    # ------------------------------------------------------------------
-    Write-Host ''
-    Write-Log "===================== TERMINÉ =====================" OK
-    Write-Log ("Applications retirées : {0} installées + {1} provisionnées." -f $appResult.RemovedInstalled, $appResult.RemovedProvisioned) INFO
-    Write-Log ("Échecs applications : {0} installées + {1} provisionnées." -f $appResult.FailedInstalled, $appResult.FailedProvisioned) INFO
-    if ($appResult.RemainingInstalled.Count -gt 0 -or $appResult.RemainingProvisioned.Count -gt 0) {
-        Write-Log "Certaines applications n'ont pas pu être retirées : consultez les avertissements ci-dessus." WARN
-    }
-    Write-Log ("Avertissements : {0} | Erreurs : {1}" -f $script:WarningCount, $script:ErrorCount) INFO
-    Write-Log "Sauvegarde : $backupDir" INFO
-    Write-Log "Journal : $($script:LogPath)" INFO
-    Write-Host ''
-    Write-Log "Déconnectez-vous et reconnectez-vous (ou redémarrez) pour appliquer complètement les réglages Démarrer/barre des tâches." INFO
-    if (-not $keepStoreEffective) {
-        Write-Log "Le Microsoft Store a été retiré (comme sur IoT LTSC). Pour le réinstaller plus tard : wsreset -i" INFO
-        Write-Log "Winget/App Installer est conservé ; les applis modernes peuvent être réinstallées via winget ou sideload MSIX." INFO
-    }
-    Write-Log "Defender, Windows Update, le pare-feu, Edge et les frameworks n'ont pas été désactivés." INFO
-    exit 0
 }
-catch {
-    Write-Log "Erreur inattendue : $($_.Exception.Message)" ERROR
-    Write-Log "Emplacement : $($_.InvocationInfo.PositionMessage)" ERROR
-    exit 1
+
+# Garde dot-source : permet aux tests unitaires de charger les fonctions sans exécuter le script.
+if ($MyInvocation.InvocationName -ne '.') {
+    Invoke-EnterpriseLTSCDebloat @PSBoundParameters
 }

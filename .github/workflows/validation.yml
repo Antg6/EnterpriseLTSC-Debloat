@@ -12,42 +12,57 @@ permissions:
 
 jobs:
   validation:
-    name: Syntaxe, encodage et aide
+    name: Analyse statique et tests
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Récupérer le dépôt
         uses: actions/checkout@v4
 
-      - name: Vérifier la syntaxe, le BOM et l'aide
+      - name: Analyser les scripts avec PSScriptAnalyzer
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $scriptPath = Join-Path $env:GITHUB_WORKSPACE 'Invoke-EnterpriseLTSCDebloat.ps1'
-          if (-not (Test-Path -LiteralPath $scriptPath)) {
-            throw "Script introuvable : $scriptPath"
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -AllowClobber
           }
+          Import-Module PSScriptAnalyzer -ErrorAction Stop
 
-          $tokens = $null
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors) | Out-Null
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object {
-              Write-Host "ERREUR ligne $($_.Extent.StartLineNumber), colonne $($_.Extent.StartColumnNumber) : $($_.Message)"
+          $settingsPath = Join-Path $env:GITHUB_WORKSPACE 'PSScriptAnalyzerSettings.psd1'
+          $targets = @(
+            (Join-Path $env:GITHUB_WORKSPACE 'Invoke-EnterpriseLTSCDebloat.ps1'),
+            (Join-Path $env:GITHUB_WORKSPACE 'tests\Test-DebloatScript.ps1')
+          )
+
+          $allFindings = @()
+          foreach ($target in $targets) {
+            if (-not (Test-Path -LiteralPath $target)) {
+              throw "Fichier introuvable : $target"
             }
-            throw "$($errors.Count) erreur(s) de syntaxe PowerShell."
+            $findings = @(Invoke-ScriptAnalyzer -Path $target -Settings $settingsPath)
+            if ($findings.Count -gt 0) {
+              $findings | Sort-Object Line | ForEach-Object {
+                Write-Host ("{0} | L{1} | {2} | {3}" -f $_.Severity, $_.Line, $_.RuleName, $_.Message)
+              }
+            }
+            $allFindings += $findings
           }
 
-          $bytes = [System.IO.File]::ReadAllBytes($scriptPath)
-          if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
-            throw "Le script doit être encodé en UTF-8 avec BOM."
+          if ($allFindings.Count -gt 0) {
+            throw "$($allFindings.Count) avertissement(s) PSScriptAnalyzer."
           }
+          Write-Host "PSScriptAnalyzer : aucun avertissement sur $($targets.Count) fichiers."
 
-          $help = Get-Help $scriptPath -ErrorAction Stop
-          if ([string]::IsNullOrWhiteSpace($help.Synopsis)) {
-            throw "Aide intégrée introuvable."
+      - name: Exécuter les tests automatisés (dont scénarios DryRun)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $testScript = Join-Path $env:GITHUB_WORKSPACE 'tests\Test-DebloatScript.ps1'
+          if (-not (Test-Path -LiteralPath $testScript)) {
+            throw "Script de test introuvable : $testScript"
           }
-
-          Write-Host "Syntaxe PowerShell valide : $($tokens.Count) jetons analysés."
-          Write-Host "Encodage UTF-8 avec BOM confirmé."
-          Write-Host "Aide reconnue : $($help.Synopsis)"
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $testScript
+          if ($LASTEXITCODE -ne 0) {
+            throw "Les tests automatisés ont échoué (code de sortie $LASTEXITCODE)."
+          }
+          Write-Host "Tous les tests automatisés ont réussi."

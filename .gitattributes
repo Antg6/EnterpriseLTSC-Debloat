@@ -1,8 +1,9 @@
 # Normalisation des fins de ligne pour les fichiers texte
 * text=auto
 
-# Le script PowerShell doit conserver ses octets exacts (BOM UTF-8 + CRLF)
+# Les scripts PowerShell doivent conserver leurs octets exacts (BOM UTF-8 + LF)
 *.ps1 -text
+*.psd1 -text
 *.reg -text
 
 # Documentation et configuration

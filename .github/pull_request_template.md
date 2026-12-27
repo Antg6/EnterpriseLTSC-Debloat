@@ -13,6 +13,8 @@ Décrivez le changement et le problème résolu.
 
 - [ ] Syntaxe PowerShell validée (0 erreur)
 - [ ] Aide intégrée reconnue (`Get-Help`)
+- [ ] Tests automatisés réussis (`tests/Test-DebloatScript.ps1`)
+- [ ] PSScriptAnalyzer sans avertissement (`PSScriptAnalyzerSettings.psd1`)
 - [ ] `-DryRun` par défaut testé
 - [ ] Options concernées testées avec `-DryRun`
 - [ ] Test réel effectué dans une machine virtuelle ou sur un poste de test (si applicable)
@@ -32,7 +34,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Invoke-EnterpriseLTSCD
 ## Vérifications
 
 - [ ] Le script reste autonome et compatible Windows PowerShell 5.1.
-- [ ] Le fichier `Invoke-EnterpriseLTSCDebloat.ps1` reste encodé en UTF-8 avec BOM.
+- [ ] Le fichier `Invoke-EnterpriseLTSCDebloat.ps1` (et `tests/Test-DebloatScript.ps1`) reste encodé en UTF-8 avec BOM.
+- [ ] Les invariants de sécurité et les tests couvrent les nouvelles cibles ou options.
 - [ ] Les commentaires, messages et documents sont en français.
 - [ ] Defender, Windows Update, le pare-feu, BITS, WpnService, Edge Update, l'imprimante et SysMain ne sont pas désactivés.
 - [ ] Edge, WebView2 et les runtimes protégés ne sont pas retirés.

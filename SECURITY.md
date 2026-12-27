@@ -4,7 +4,8 @@
 
 | Version | Prise en charge |
 |---|---|
-| 1.0.x | Oui |
+| 1.1.x | Oui |
+| 1.0.x | Non (utilisez 1.1.0 ou supérieur) |
 
 ## Signaler une vulnérabilité
 
@@ -27,6 +28,7 @@ Le script s'exécute avec des privilèges administrateur et modifie le registre,
 - une élévation de privilèges non intentionnelle ;
 - une suppression ou une altération de fichiers personnels ;
 - la désactivation non intentionnelle d'un composant de sécurité (Defender, Windows Update, pare-feu, BITS, notifications Push, Edge Update) ;
+- le contournement des garde-fous et invariants de sécurité (applications, services, registre, tâches planifiées protégés) ;
 - l'exécution de code arbitraire à partir d'une entrée non fiable ;
 - une injection de commande via les options, les noms de paquets ou les fichiers de sauvegarde.
 
