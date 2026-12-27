@@ -8,12 +8,13 @@ Merci de votre intérêt pour EnterpriseLTSC-Debloat. Les contributions sont bie
 - Les commentaires, l'aide et les messages destinés à l'utilisateur sont rédigés en **français**.
 - Le fichier `Invoke-EnterpriseLTSCDebloat.ps1` doit rester encodé en **UTF-8 avec BOM**.
 - Ne pas désactiver Defender, Windows Update, le pare-feu, BITS, WpnService, Edge Update, l'imprimante ou SysMain.
-- Ne pas retirer Edge, WebView2 ni les runtimes protégés (`Microsoft.UI.Xaml*`, `Microsoft.VCLibs*`, `Microsoft.WindowsAppRuntime*`, `Microsoft.WindowsAppRuntime.CBS*`, `Microsoft.NET.Native.*`).
+- Ne pas couper la recherche locale et l'indexation (`WSearch`), l'audio, le réseau ni le plan d'alimentation ; ne supprimer aucun fichier personnel.
+- Ne pas retirer Edge, WebView2 ni les runtimes protégés (`Microsoft.UI.Xaml*`, `Microsoft.VCLibs*`, `Microsoft.WindowsAppRuntime*`, `Microsoft.WindowsAppRuntime.CBS*`, `Microsoft.NET.Native.*`, `Microsoft.DesktopAppInstaller*`, `Microsoft.Windows.SecHealthUI*`).
 - Ne pas ajouter de script d'activation, de contournement de licence ou de contenu tiers sans rapport avec le débloatage.
-- Toute nouvelle opération doit gérer ses erreurs individuellement et ne pas interrompre le reste du script.
+- Toute nouvelle opération doit gérer ses erreurs individuellement et ne pas interrompre le reste du script. Elle doit aussi être rattachée à une catégorie du catalogue (`$script:ModificationCatalog`, portée par `$script:CurrentCategory` ou par l'objet application/service/tâche) afin de respecter le consentement par catégorie et d'être correctement filtrée par `Get-FilteredDebloatPlan`.
 - Toute nouvelle cible doit respecter les garde-fous : ajouter les motifs nécessaires dans les listes de protection (`ProtectedAppPatterns`, `ProtectedServices`, `ProtectedRegistryPathPatterns`, `ForbiddenRegistryValueNames`, `ProtectedTaskPathPatterns`) et les tests correspondants.
 - Le script principal doit conserver sa garde dot-source en fin de fichier (`if ($MyInvocation.InvocationName -ne '.')`), afin que `tests/Test-DebloatScript.ps1` puisse charger les fonctions sans exécuter le programme principal.
-- Toute nouvelle fonction destinée aux tests doit rester sans effet de bord ; les opérations réelles sont regroupées dans les fonctions d'exécution (`Invoke-RegistryPlan`, `Invoke-ServiceChange`, `Disable-TelemetryTask`, `Remove-TargetApp`, `Remove-OneDriveClient`).
+- Toute nouvelle fonction destinée aux tests doit rester sans effet de bord ; les opérations réelles sont regroupées dans les fonctions d'exécution (`Invoke-RegistryPlan`, `Invoke-ServiceChange`, `Disable-TelemetryTask`, `Remove-TargetApp`, `Remove-OneDriveClient`). Le consentement est géré par les fonctions sans effet de bord `Get-ConsentCategoryList`, `Get-ConsentCategoryDetail`, `ConvertTo-ConsentAnswer`, `Resolve-ConsentDecision` et `Get-FilteredDebloatPlan`.
 
 ## Proposer une modification
 
@@ -25,7 +26,7 @@ Merci de votre intérêt pour EnterpriseLTSC-Debloat. Les contributions sont bie
    ```
 
 3. Modifiez le script, les tests (`tests/Test-DebloatScript.ps1`) et, si nécessaire, la documentation (`README.md`, `docs/`, `CHANGELOG.md`).
-4. Exécutez le harnais de tests automatisés (syntaxe, BOM, aide, garde dot-source, protections, plan, `-DryRun` dans un processus enfant) :
+4. Exécutez le harnais de tests automatisés (syntaxe, BOM, aide, garde dot-source, protections, plan, catalogue des catégories, consentement et filtrage, `-DryRun` et scénarios interactifs simulés dans un processus enfant) :
 
    ```powershell
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-DebloatScript.ps1
@@ -47,7 +48,7 @@ Merci de votre intérêt pour EnterpriseLTSC-Debloat. Les contributions sont bie
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Invoke-EnterpriseLTSCDebloat.ps1 -DryRun -KeepStore -KeepOneDrive -KeepApps 'Microsoft.ZuneMusic,Microsoft.WindowsNotepad'
    ```
 
-   Le script de test simule Windows 11 Enterprise (système, services, tâches planifiées et inventaire Appx) pour les scénarios `-DryRun`, y compris en intégration continue sur un runner Windows Server ; les tests réels restent à faire en VM.
+   Le script de test simule Windows 11 Enterprise (système, services, tâches planifiées et inventaire Appx) pour les scénarios `-DryRun` et le mode interactif (réponses simulées : `?`, `O`, `N`, `A`, `R`, confirmation finale), y compris en intégration continue sur un runner Windows Server ; les tests réels restent à faire en VM (notamment pour vérifier l'affichage des questions et de l'apport de chaque catégorie).
 
 7. Ajoutez une entrée dans `CHANGELOG.md` si le changement est visible pour l'utilisateur.
 8. Ouvrez une pull request en remplissant le modèle fourni.

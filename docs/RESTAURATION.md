@@ -18,6 +18,8 @@
 | `NTUSER.DAT.default.bak` | Copie du profil utilisateur par défaut avant modification |
 | `LISEZ-MOI.txt` | Rappel de la procédure de restauration |
 
+> **Mode interactif :** seules les catégories que vous avez acceptées (et confirmées par `OUI`) sont modifiées. La sauvegarde, les exports `.reg`, la copie du profil par défaut et `taches-desactivees.txt` ne contiennent donc que le périmètre retenu. Le journal `debloat-<horodatage>.log` conserve le détail des décisions : catégories acceptées et refusées, raison du choix (choix explicite, tout accepter, tout refuser, `-Force`), options et plan retenu.
+
 ## Restaurer le registre
 
 Ouvrez une console **PowerShell en administrateur**, puis :
@@ -81,10 +83,12 @@ Pour les applications provisionnées, la réinstallation pour de nouveaux profil
 
 Les valeurs `Start` des services modifiés sont incluses dans les exports `.reg` (clés `HKLM\SYSTEM\CurrentControlSet\Services\<service>`). Après import du registre, redémarrez le PC pour que les changements de démarrage des services soient pris en compte.
 
-Pour réactiver manuellement un service, utilisez par exemple :
+Le script désactive 8 services (`DiagTrack`, `dmwappushservice`, `WerSvc`, `MapsBroker`, `RetailDemo`, `WMPNetworkSvc`, `RemoteRegistry`, `lfsvc`) et passe 3 services en démarrage manuel (`WSAIFabricSvc`, `DPS`, `PcaSvc`). Pour réactiver manuellement un service, utilisez par exemple :
 
 ```powershell
 Set-Service -Name DiagTrack -StartupType Automatic
+Set-Service -Name DPS -StartupType Automatic
+Set-Service -Name PcaSvc -StartupType Automatic
 ```
 
-Adaptez le type de démarrage selon le service concerné.
+Adaptez le type de démarrage (`Automatic`, `Manual`, etc.) selon le service concerné et son état d'origine.

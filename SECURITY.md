@@ -4,8 +4,9 @@
 
 | Version | Prise en charge |
 |---|---|
-| 1.1.x | Oui |
-| 1.0.x | Non (utilisez 1.1.0 ou supérieur) |
+| 1.2.x | Oui |
+| 1.1.x | Non (utilisez 1.2.0 ou supérieur) |
+| 1.0.x | Non (utilisez 1.2.0 ou supérieur) |
 
 ## Signaler une vulnérabilité
 
