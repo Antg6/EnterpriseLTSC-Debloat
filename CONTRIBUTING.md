@@ -47,7 +47,7 @@ Merci de votre intérêt pour EnterpriseLTSC-Debloat. Les contributions sont bie
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Invoke-EnterpriseLTSCDebloat.ps1 -DryRun -KeepStore -KeepOneDrive -KeepApps 'Microsoft.ZuneMusic,Microsoft.WindowsNotepad'
    ```
 
-   Le script de test utilise une simulation de Windows 11 Enterprise pour les scénarios `-DryRun` en intégration continue ; les tests réels restent à faire en VM.
+   Le script de test simule Windows 11 Enterprise (système, services, tâches planifiées et inventaire Appx) pour les scénarios `-DryRun`, y compris en intégration continue sur un runner Windows Server ; les tests réels restent à faire en VM.
 
 7. Ajoutez une entrée dans `CHANGELOG.md` si le changement est visible pour l'utilisateur.
 8. Ouvrez une pull request en remplissant le modèle fourni.

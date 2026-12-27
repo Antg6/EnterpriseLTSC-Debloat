@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Récupérer le dépôt
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Analyser les scripts avec PSScriptAnalyzer
         shell: powershell
@@ -61,8 +61,45 @@ jobs:
           if (-not (Test-Path -LiteralPath $testScript)) {
             throw "Script de test introuvable : $testScript"
           }
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $testScript
-          if ($LASTEXITCODE -ne 0) {
-            throw "Les tests automatisés ont échoué (code de sortie $LASTEXITCODE)."
+
+          $lines = New-Object 'System.Collections.Generic.List[string]'
+          $previous = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $testScript 2>&1 | ForEach-Object {
+              $line = [string]$_
+              $lines.Add($line)
+              Write-Host $line
+            }
+            $exitCode = $LASTEXITCODE
+          }
+          finally {
+            $ErrorActionPreference = $previous
+          }
+
+          $isSuccess = ($exitCode -eq 0)
+          foreach ($line in $lines) {
+            if ($line -match '^\[FAIL\]') {
+              $annotation = $line.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host ("::error::{0}" -f $annotation)
+            }
+          }
+
+          if ($env:GITHUB_STEP_SUMMARY) {
+            $summary = New-Object 'System.Collections.Generic.List[string]'
+            $summary.Add('### Tests automatisés')
+            $summary.Add('')
+            $summary.Add(('Résultat : **{0}**' -f $(if ($isSuccess) { 'réussite' } else { "échec (code de sortie $exitCode)" })))
+            $summary.Add('')
+            $summary.Add('```text')
+            foreach ($line in $lines) {
+              $summary.Add(($line -replace '`', "'"))
+            }
+            $summary.Add('```')
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding UTF8
+          }
+
+          if (-not $isSuccess) {
+            throw "Les tests automatisés ont échoué (code de sortie $exitCode)."
           }
           Write-Host "Tous les tests automatisés ont réussi."

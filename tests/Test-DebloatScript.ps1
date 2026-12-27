@@ -11,8 +11,9 @@
       - les invariants de sécurité et le contenu du plan de débloatage ;
       - les variantes DryRun du script dans un processus enfant Windows PowerShell 5.1.
 
-    Les tests DryRun utilisent un script enfant qui simule Windows 11 Enterprise (build 26100)
-    afin de pouvoir s'exécuter aussi sur un runner d'intégration continue Windows Server.
+    Les tests DryRun utilisent un script enfant qui simule Windows 11 Enterprise (build 26100),
+    ses services, ses tâches planifiées et son inventaire Appx afin de s'exécuter à l'identique
+    sur un poste Windows 11 ou sur un runner d'intégration continue Windows Server.
 
 .PARAMETER ScriptPath
     Chemin du script principal à tester. Par défaut, le script situé à la racine du dépôt.
@@ -893,7 +894,9 @@ param(
 )
 $ErrorActionPreference = 'Continue'
 
-# Simulation du système d'exploitation pour permettre les tests DryRun sur tout hôte Windows.
+# Simulation du système d'exploitation pour permettre les tests DryRun sur tout hôte Windows
+# (y compris un runner d'intégration continue Windows Server, qui ne possède ni les mêmes
+# services, ni les mêmes tâches planifiées, ni les mêmes applications préinstallées).
 function Get-CimInstance {
     [CmdletBinding()]
     param([Parameter(Position = 0)][string]$ClassName)
@@ -920,6 +923,60 @@ function Get-ItemProperty {
         }
     }
     return $null
+}
+
+function Get-Service {
+    [CmdletBinding()]
+    param([Parameter(Position = 0)][string[]]$Name)
+
+    $simulated = @(
+        'DiagTrack', 'dmwappushservice', 'WerSvc', 'MapsBroker', 'RetailDemo',
+        'WMPNetworkSvc', 'RemoteRegistry', 'lfsvc', 'WSAIFabricSvc'
+    )
+    foreach ($requested in @($Name)) {
+        if ($simulated -contains $requested) {
+            [pscustomobject]@{ Name = $requested; Status = 'Stopped'; StartType = 'Manual' }
+        }
+    }
+}
+
+function Get-ScheduledTask {
+    [CmdletBinding()]
+    param()
+
+    return @(
+        [pscustomobject]@{ TaskPath = '\Microsoft\Windows\Application Experience\'; TaskName = 'ProgramDataUpdater'; State = 'Ready' },
+        [pscustomobject]@{ TaskPath = '\Microsoft\Windows\Application Experience\'; TaskName = 'MareBackup'; State = 'Ready' },
+        [pscustomobject]@{ TaskPath = '\Microsoft\Windows\Feedback\Siuf\'; TaskName = 'DmClient'; State = 'Disabled' },
+        [pscustomobject]@{ TaskPath = '\Microsoft\Windows\Defrag\'; TaskName = 'ScheduledDefrag'; State = 'Ready' }
+    )
+}
+
+function Get-AppxPackage {
+    [CmdletBinding()]
+    param([switch]$AllUsers)
+
+    $packages = @(
+        [pscustomobject]@{ Name = 'Clipchamp.Clipchamp'; PackageFullName = 'Clipchamp.Clipchamp_1.0.0.0_x64__8wekyb3d8bbwe' },
+        [pscustomobject]@{ Name = 'Microsoft.ZuneVideo'; PackageFullName = 'Microsoft.ZuneVideo_4.53.0.0_x64__8wekyb3d8bbwe' },
+        [pscustomobject]@{ Name = 'Contoso.FakeApplication'; PackageFullName = 'Contoso.FakeApplication_1.0.0.0_x64__8wekyb3d8bbwe' }
+    )
+    if ($AllUsers) {
+        # Paquet installé pour un autre utilisateur : visible uniquement avec -AllUsers.
+        $packages += [pscustomobject]@{ Name = 'Contoso.AutreUtilisateur'; PackageFullName = 'Contoso.AutreUtilisateur_1.0.0.0_x64__8wekyb3d8bbwe' }
+    }
+    return $packages
+}
+
+function Get-AppxProvisionedPackage {
+    [CmdletBinding()]
+    param([switch]$Online)
+
+    if (-not $Online) { return @() }
+    return @(
+        [pscustomobject]@{ PackageName = 'Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe' },
+        [pscustomobject]@{ PackageName = 'Microsoft.WindowsStore_22304.1401.2.0_neutral_~_8wekyb3d8bbwe' }
+    )
 }
 
 & $TargetScript -DryRun -KeepStore:$KeepStore -KeepOneDrive:$KeepOneDrive -RemoveEssentials:$RemoveEssentials -PerformanceVisuals:$PerformanceVisuals -KeepApps $KeepApps
@@ -972,7 +1029,9 @@ exit $LASTEXITCODE
             Assert-Equal 0 $Scenario.ExitCode "Code de sortie : $($Scenario.ExitCode)`n$($Scenario.Output)"
             Assert-NotMatch $Scenario.Output '\[ERROR\]' 'Aucune erreur ne doit apparaître en DryRun'
             Assert-Match $Scenario.Output 'invariants de s\S*curit\S* : OK \(aucun composant prot' 'Contrôle des invariants OK absent'
-            Assert-Match $Scenario.Output 'seraient d\S*sactiv\S*es \(\d+\)' 'Ligne des tâches planifiées absente'
+            Assert-Match $Scenario.Output 'T\S*ches planifi\S*es qui seraient d\S*sactiv\S*es \(2\) : \\Microsoft\\Windows\\Application Experience\\ProgramDataUpdater, \\Microsoft\\Windows\\Application Experience\\MareBackup' 'Tâches simulées à désactiver (2)'
+            Assert-NotMatch $Scenario.Output 'DmClient' 'Une tâche déjà désactivée ne doit pas être listée'
+            Assert-NotMatch $Scenario.Output 'ScheduledDefrag' 'Une tâche hors télémétrie ne doit pas être listée'
             Assert-True ($null -ne $Scenario.Metrics) 'Ligne Plan introuvable'
             Assert-Equal $Scenario.Metrics.RegOps $Scenario.Metrics.RegDry 'Cohérence des compteurs registre'
             Assert-Equal 28 $Scenario.Metrics.Tasks 'Nombre de tâches planifiées dans le plan'
@@ -982,7 +1041,11 @@ exit $LASTEXITCODE
             $scenario = $script:DryRunResults['Default']
             & $commonDryRunChecks $scenario
             Assert-Equal 61 $scenario.Metrics.Apps 'Applications ciblées'
-            Assert-Equal 9 $scenario.Metrics.Services 'Services attendus sur un hôte complet'
+            Assert-Equal 9 $scenario.Metrics.Services 'Services simulés (hôte complet)'
+            Assert-Match $scenario.Output 'Services \S* configurer : DiagTrack \(Start=4\), dmwappushservice \(Start=4\), WerSvc \(Start=4\), MapsBroker \(Start=4\), RetailDemo \(Start=4\), WMPNetworkSvc \(Start=4\), RemoteRegistry \(Start=4\), lfsvc \(Start=4\), WSAIFabricSvc \(Start=3\)' 'Liste des services simulés'
+            Assert-Match $scenario.Output 'Pr\S*sentes maintenant \((2|3)\) : Clipchamp\.Clipchamp, (Microsoft\.WindowsStore, )?Microsoft\.ZuneVideo' 'Inventaire simulé (Store visible en plus avec les droits administrateur)'
+            Assert-NotMatch $scenario.Output 'Contoso\.' 'Les applications hors cibles ne doivent pas être listées comme présentes'
+            Assert-NotMatch $scenario.Output 'Microsoft\.VCLibs' 'Un runtime protégé ne doit pas être listé comme présent'
             Assert-Match $scenario.Output 'Microsoft Store : retir' 'Store retiré par défaut'
             Assert-Match $scenario.Output 'OneDrive : d\S*sinstallation via OneDriveSetup\.exe /uninstall' 'OneDrive désinstallé par défaut'
         }
@@ -995,6 +1058,7 @@ exit $LASTEXITCODE
                 Assert-Equal 59 $scenario.Metrics.Apps "$name : applications ciblées"
                 Assert-Equal ($baseline.RegOps - 2) $scenario.Metrics.RegOps "$name : opérations registre (sans NoUseStoreOpenWith)"
                 Assert-Equal $baseline.Keys $scenario.Metrics.Keys "$name : mêmes clés de registre"
+                Assert-Match $scenario.Output 'Pr\S*sentes maintenant \(2\) : Clipchamp\.Clipchamp, Microsoft\.ZuneVideo' "$name : inventaire simulé sans le Store conservé"
                 Assert-Match $scenario.Output 'Microsoft Store : conserv' "$name : Store conservé"
                 Assert-NotMatch $scenario.Output 'NoUseStoreOpenWith' "$name : NoUseStoreOpenWith ne doit pas apparaître dans le plan DryRun"
             }
@@ -1052,6 +1116,7 @@ exit $LASTEXITCODE
             Assert-Equal 53 $scenario.Metrics.Apps '61 - 2 (Store) - 6 (Xbox) = 53'
             Assert-Equal ($baseline.RegOps - 7) $scenario.Metrics.RegOps 'Opérations registre combinées'
             Assert-Equal ($baseline.Keys - 3) $scenario.Metrics.Keys 'Clés combinées'
+            Assert-Match $scenario.Output 'Pr\S*sentes maintenant \(2\) : Clipchamp\.Clipchamp, Microsoft\.ZuneVideo' 'Inventaire simulé sans le Store conservé'
             Assert-Match $scenario.Output 'Microsoft Store : conserv' 'Store conservé'
             Assert-Match $scenario.Output 'OneDrive : conserv' 'OneDrive conservé'
         }

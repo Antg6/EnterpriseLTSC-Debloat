@@ -32,7 +32,7 @@ Script PowerShell autonome pour **Windows 11 Enterprise, Enterprise LTSC, IoT En
 - **Sécurité :** ne désactive ni Defender, ni Windows Update, ni le pare-feu, ni BITS, ni WpnService, ni Edge Update, et ne retire pas Edge, WebView2 ou les runtimes Appx.
 - **Garde-fous :** des invariants de sécurité vérifient le plan complet avant toute action (même en `-DryRun`) et interrompent le script si une cible protégée est détectée ; chaque fonction d'exécution applique aussi ses propres protections.
 - **Sauvegardes :** point de restauration système (si possible), export du registre avant modification, copie du profil par défaut, journalisation détaillée du plan et résumé final.
-- **Tests :** harnais autonome `tests/Test-DebloatScript.ps1` (41 tests, dont 9 scénarios `-DryRun` en processus enfant) et analyse PSScriptAnalyzer sans avertissement.
+- **Tests :** harnais autonome `tests/Test-DebloatScript.ps1` (41 tests, dont 9 scénarios `-DryRun` en processus enfant avec environnement simulé, exécutés aussi sur runner Windows Server) et analyse PSScriptAnalyzer sans avertissement.
 
 ## Prérequis
 

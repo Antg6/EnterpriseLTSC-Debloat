@@ -16,9 +16,9 @@ Le format s'inspire de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/) 
 - Stratégies `CloudContent` de portée utilisateur complétées sous HKCU : `DisableSpotlightCollectionOnDesktop`, `DisableWindowsSpotlightOnSettings`, `DisableWindowsSpotlightOnActionCenter`, `DisableWindowsSpotlightWindowsWelcomeExperience`, `DisableThirdPartySuggestions`, `DisableTailoredExperiencesWithDiagnosticData`.
 - Journal détaillé du plan complet (applications, services, tâches, opérations registre) dans le fichier de log de chaque exécution réelle.
 - Gestion d'une ruche `HKU\_EnterpriseDebloatDefault` résiduelle d'une exécution interrompue, et déchargement du profil par défaut avec 3 tentatives ; l'état est reporté dans le résumé final.
-- **Tests automatisés** : harnais PowerShell 5.1 autonome `tests/Test-DebloatScript.ps1` (41 tests : structure, BOM, aide, garde dot-source, fonctions pures, protection des composants, invariants, contenu du plan, registre sur clé temporaire, opération interdite ignorée, 9 scénarios `-DryRun` en processus enfant).
+- **Tests automatisés** : harnais PowerShell 5.1 autonome `tests/Test-DebloatScript.ps1` (41 tests : structure, BOM, aide, garde dot-source, fonctions pures, protection des composants, invariants, contenu du plan, registre sur clé temporaire, opération interdite ignorée, 9 scénarios `-DryRun` en processus enfant avec système, services, tâches planifiées et inventaire Appx simulés, donc indépendants de l'hôte).
 - Configuration `PSScriptAnalyzerSettings.psd1` avec exclusions justifiées ; analyse PSScriptAnalyzer sans aucun avertissement.
-- Workflow GitHub Actions enrichi : analyse PSScriptAnalyzer, tests automatisés et scénarios `-DryRun`.
+- Workflow GitHub Actions enrichi : `actions/checkout@v7`, analyse PSScriptAnalyzer, tests automatisés avec résumé dans le job et annotations d'échec, et scénarios `-DryRun`.
 
 ### Modifié
 

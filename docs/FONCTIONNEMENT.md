@@ -253,6 +253,6 @@ Le harnais `tests/Test-DebloatScript.ps1` charge le script par dot-source (la ga
 - les protections et les invariants pour les applications, services, registre et tâches ;
 - le contenu exact du plan de registre, des services et des tâches, ainsi que les variantes d'options ;
 - l'écriture et la suppression de valeurs dans une clé HKCU temporaire, y compris une chaîne vide et une opération interdite ignorée ;
-- 9 scénarios `-DryRun` exécutés dans un processus Windows PowerShell 5.1 enfant simulant Windows 11 Enterprise, sans création de fichier sous `ProgramData`.
+- 9 scénarios `-DryRun` exécutés dans un processus Windows PowerShell 5.1 enfant simulant Windows 11 Enterprise, ses services, ses tâches planifiées et son inventaire Appx (afin d'obtenir les mêmes résultats sur un poste Windows 11 et sur un runner d'intégration continue Windows Server), sans création de fichier sous `ProgramData`.
 
 Exécution : `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-DebloatScript.ps1`. Le script de test renvoie `0` si tous les tests réussissent, `1` sinon.
