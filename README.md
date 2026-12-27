@@ -7,9 +7,7 @@ Script PowerShell autonome pour **Windows 11 Enterprise, Enterprise LTSC, IoT En
 
 > **Microsoft Store :** il est retiré par défaut, comme sur IoT Enterprise LTSC. Ajoutez `-KeepStore` si vous souhaitez le conserver.
 
-<!-- Badge à activer après publication (remplacez COMPTE et DEPOT) :
-![Validation PowerShell](https://github.com/COMPTE/DEPOT/actions/workflows/validation.yml/badge.svg)
--->
+[![Validation PowerShell](https://github.com/Antg6/EnterpriseLTSC-Debloat/actions/workflows/validation.yml/badge.svg)](https://github.com/Antg6/EnterpriseLTSC-Debloat/actions/workflows/validation.yml)
 
 ## Sommaire
 
@@ -49,8 +47,8 @@ Le script doit être lancé depuis votre propre compte, dans une console PowerSh
 ## Démarrage rapide
 
 ```powershell
-# Récupérer le dépôt (remplacez <votre-compte>)
-git clone https://github.com/<votre-compte>/EnterpriseLTSC-Debloat.git
+# Récupérer le dépôt
+git clone https://github.com/Antg6/EnterpriseLTSC-Debloat.git
 Set-Location -LiteralPath .\EnterpriseLTSC-Debloat
 
 # 1. Simuler, sans rien modifier
